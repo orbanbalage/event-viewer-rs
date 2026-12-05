@@ -1,12 +1,15 @@
-[package]
-name = "event-viewer-rs"
+[workspace]
+resolver = "3"
+members = ["crates/evcore", "crates/evapp"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "Fast, non-blocking Windows Event Viewer replacement"
 license = "MIT"
 publish = false
 
-[dependencies]
+[workspace.dependencies]
+windows = "0.101"
 
 [profile.release]
 lto = true
