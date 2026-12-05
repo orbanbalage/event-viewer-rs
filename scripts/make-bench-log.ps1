@@ -16,9 +16,12 @@ $source = 'EvBenchSource'
 if (-not [System.Diagnostics.EventLog]::SourceExists($source)) {
     [System.Diagnostics.EventLog]::CreateEventSource($source, $log)
 }
-$el = New-Object System.Diagnostics.EventLog($log)
-$el.MaximumKilobytes = 4194240   # ~4 GB, so nothing is overwritten
-$el.ModifyOverflowPolicy([System.Diagnostics.OverflowAction]::OverwriteAsNeeded, 0)
+# Write one event so the log file exists, then grow it with wevtutil. Setting MaximumKilobytes through .NET only
+# changes the registry, and the service keeps the 1 MB default until restarted, so the log would wrap.
+[System.Diagnostics.EventLog]::WriteEntry($source, 'EvBench created.')
+& wevtutil.exe sl $log /ms:1073741824 /rt:false /ab:false
+if ($LASTEXITCODE -ne 0) { throw "wevtutil sl failed with $LASTEXITCODE" }
+& wevtutil.exe cl $log
 
 $writer = New-Object System.Diagnostics.EventLog($log)
 $writer.Source = $source
@@ -29,3 +32,6 @@ for ($i = 1; $i -le $Count; $i++) {
     if ($i % 10000 -eq 0) { Write-Host "$i events written ($([int]$sw.Elapsed.TotalSeconds) s)" }
 }
 Write-Host "Done: $Count events in $([int]$sw.Elapsed.TotalSeconds) s"
+$have = (Get-WinEvent -ListLog $log).RecordCount
+Write-Host "EvBench now holds $have events"
+if ($have -lt $Count) { throw "EvBench holds $have events, expected $Count. The log wrapped." }
