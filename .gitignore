@@ -1,2 +1,10 @@
 /target
 *.pdb
+
+# Never commit third-party binaries (e.g. Microsoft DLLs studied for research)
+*.dll
+*.exe
+*.sys
+*.ex_
+*.dl_
+/research-bin/
