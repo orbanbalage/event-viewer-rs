@@ -22,14 +22,40 @@ pub const WORKERS: usize = 4;
 /// What the engine reports to the UI. `generation` lets the UI drop replies for a log it no longer shows.
 #[derive(Debug, Clone)]
 pub enum Notice {
-    Opened { generation: u64, count: Option<u64>, backend: &'static str },
-    OpenFailed { generation: u64, error: Error },
-    PageReady { generation: u64, first: u64, len: u32 },
-    PageFailed { generation: u64, first: u64, error: Error },
+    Opened {
+        generation: u64,
+        count: Option<u64>,
+        backend: &'static str,
+    },
+    OpenFailed {
+        generation: u64,
+        error: Error,
+    },
+    PageReady {
+        generation: u64,
+        first: u64,
+        len: u32,
+    },
+    PageFailed {
+        generation: u64,
+        first: u64,
+        error: Error,
+    },
     /// The row count grew (streamed logs) or changed after a refresh.
-    CountChanged { generation: u64, count: u64, complete: bool },
-    Formatted { generation: u64, index: u64 },
-    Details { generation: u64, index: u64, xml: Result<String, Error> },
+    CountChanged {
+        generation: u64,
+        count: u64,
+        complete: bool,
+    },
+    Formatted {
+        generation: u64,
+        index: u64,
+    },
+    Details {
+        generation: u64,
+        index: u64,
+        xml: Result<String, Error>,
+    },
     Tree(Result<LogNode, Error>),
 }
 
@@ -95,7 +121,12 @@ struct State {
 impl State {
     fn push(&mut self, priority: Priority, kind: JobKind) {
         self.seq += 1;
-        let job = Job { priority, seq: self.seq, generation: self.generation, kind };
+        let job = Job {
+            priority,
+            seq: self.seq,
+            generation: self.generation,
+            kind,
+        };
         self.queue.push(job);
     }
 
@@ -127,7 +158,10 @@ pub struct Engine {
 
 impl Engine {
     /// `backends` are tried in order; the first that supports a log opens it.
-    pub fn new(backends: Vec<Arc<dyn Backend>>, notify: impl Fn(Notice) + Send + Sync + 'static) -> Engine {
+    pub fn new(
+        backends: Vec<Arc<dyn Backend>>,
+        notify: impl Fn(Notice) + Send + Sync + 'static,
+    ) -> Engine {
         assert!(!backends.is_empty(), "at least one backend");
         let inner = Arc::new(Inner {
             backends,
@@ -256,7 +290,12 @@ impl Engine {
 
     /// Name of the backend serving the open log.
     pub fn backend_for(&self, log: &LogId) -> &'static str {
-        self.inner.backends.iter().find(|b| b.supports(log)).map(|b| b.name()).unwrap_or("none")
+        self.inner
+            .backends
+            .iter()
+            .find(|b| b.supports(log))
+            .map(|b| b.name())
+            .unwrap_or("none")
     }
 }
 
@@ -291,7 +330,8 @@ fn worker(inner: Arc<Inner>) {
         // A bug in a backend must not kill the worker or leave the row "loading" forever.
         let generation = job.generation;
         let kind = job.kind.clone();
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&inner, job, log)));
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&inner, job, log)));
         if outcome.is_err() {
             recover_from_panic(&inner, generation, kind);
         }
@@ -312,18 +352,32 @@ fn recover_from_panic(inner: &Inner, generation: u64, kind: JobKind) {
         JobKind::Page(page) => {
             s.pages_inflight.remove(&page);
             drop(s);
-            (inner.notify)(Notice::PageFailed { generation, first: page * PAGE_LEN as u64, error });
+            (inner.notify)(Notice::PageFailed {
+                generation,
+                first: page * PAGE_LEN as u64,
+                error,
+            });
         }
         JobKind::Format(index) => {
             s.format_inflight.remove(&index);
-            s.formatted.insert(index, Arc::new(Formatted { task_category: String::new(), message: error.message }));
+            s.formatted.insert(
+                index,
+                Arc::new(Formatted {
+                    task_category: String::new(),
+                    message: error.message,
+                }),
+            );
             s.formatted_lru.push_back(index);
             drop(s);
             (inner.notify)(Notice::Formatted { generation, index });
         }
         JobKind::Details(index) => {
             drop(s);
-            (inner.notify)(Notice::Details { generation, index, xml: Err(error) });
+            (inner.notify)(Notice::Details {
+                generation,
+                index,
+                xml: Err(error),
+            });
         }
     }
 }
@@ -334,7 +388,10 @@ fn run(inner: &Inner, job: Job, log: Option<Arc<dyn OpenLog>>) {
         JobKind::Open(id) => {
             let backend = inner.backends.iter().find(|b| b.supports(&id)).cloned();
             let Some(backend) = backend else {
-                (inner.notify)(Notice::OpenFailed { generation, error: Error::new(format!("No backend can open {id}")) });
+                (inner.notify)(Notice::OpenFailed {
+                    generation,
+                    error: Error::new(format!("No backend can open {id}")),
+                });
                 return;
             };
             match backend.open(&id) {
@@ -353,7 +410,11 @@ fn run(inner: &Inner, job: Job, log: Option<Arc<dyn OpenLog>>) {
                     s.push(Priority::Visible, JobKind::Page(0));
                     drop(s);
                     inner.wake.notify_all();
-                    (inner.notify)(Notice::Opened { generation, count, backend: backend.name() });
+                    (inner.notify)(Notice::Opened {
+                        generation,
+                        count,
+                        backend: backend.name(),
+                    });
                 }
                 Err(error) => (inner.notify)(Notice::OpenFailed { generation, error }),
             }
@@ -381,7 +442,9 @@ fn run(inner: &Inner, job: Job, log: Option<Arc<dyn OpenLog>>) {
                         if len < PAGE_LEN {
                             s.complete = true;
                             changed = true;
-                        } else if !s.pages_inflight.contains(&(page + 1)) && !s.pages.contains_key(&(page + 1)) {
+                        } else if !s.pages_inflight.contains(&(page + 1))
+                            && !s.pages.contains_key(&(page + 1))
+                        {
                             // Keep streaming in the background until the end.
                             s.pages_inflight.insert(page + 1);
                             s.push(Priority::Prefetch, JobKind::Page(page + 1));
@@ -400,13 +463,25 @@ fn run(inner: &Inner, job: Job, log: Option<Arc<dyn OpenLog>>) {
                     drop(s);
                     inner.wake.notify_all();
                     if let Some((count, complete)) = count_notice {
-                        (inner.notify)(Notice::CountChanged { generation, count, complete });
+                        (inner.notify)(Notice::CountChanged {
+                            generation,
+                            count,
+                            complete,
+                        });
                     }
-                    (inner.notify)(Notice::PageReady { generation, first, len });
+                    (inner.notify)(Notice::PageReady {
+                        generation,
+                        first,
+                        len,
+                    });
                 }
                 Err(error) => {
                     drop(s);
-                    (inner.notify)(Notice::PageFailed { generation, first, error });
+                    (inner.notify)(Notice::PageFailed {
+                        generation,
+                        first,
+                        error,
+                    });
                 }
             }
         }
@@ -455,7 +530,11 @@ fn run(inner: &Inner, job: Job, log: Option<Arc<dyn OpenLog>>) {
                 Some(row) => log.details_xml(&row),
                 None => Err(Error::new("The event is no longer loaded.")),
             };
-            (inner.notify)(Notice::Details { generation, index, xml });
+            (inner.notify)(Notice::Details {
+                generation,
+                index,
+                xml,
+            });
         }
     }
 }

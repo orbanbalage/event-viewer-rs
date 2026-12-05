@@ -1,8 +1,8 @@
 use evcore::engine::{Engine, Notice, PAGE_LEN};
-use evcore::fake::{fake_row, FakeBackend};
+use evcore::fake::{FakeBackend, fake_row};
 use evcore::{Backend, LogId};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,7 +32,9 @@ fn open_reports_count_and_first_page() {
     let (e, rx) = engine(FakeBackend::new(1_000_000));
     let g = e.open(LogId::Channel("Application".into()));
     let n = wait_for(&rx, |n| matches!(n, Notice::Opened { .. }));
-    assert!(matches!(n, Notice::Opened { generation, count: Some(1_000_000), .. } if generation == g));
+    assert!(
+        matches!(n, Notice::Opened { generation, count: Some(1_000_000), .. } if generation == g)
+    );
     wait_for(&rx, |n| matches!(n, Notice::PageReady { first: 0, .. }));
     assert_eq!(e.with_row(5, |r| r.clone()), Some(fake_row(5)));
 }
@@ -46,10 +48,20 @@ fn opening_a_huge_log_reads_only_what_is_asked() {
     wait_for(&rx, |n| matches!(n, Notice::PageReady { .. }));
     // Jump to the middle, like dragging the scroll bar.
     let mid = 5_000_000;
-    assert!(e.with_row(mid, |_| ()).is_none(), "miss returns immediately");
-    wait_for(&rx, |n| matches!(n, Notice::PageReady { first, .. } if *first == mid / PAGE_LEN as u64 * PAGE_LEN as u64));
+    assert!(
+        e.with_row(mid, |_| ()).is_none(),
+        "miss returns immediately"
+    );
+    wait_for(
+        &rx,
+        |n| matches!(n, Notice::PageReady { first, .. } if *first == mid / PAGE_LEN as u64 * PAGE_LEN as u64),
+    );
     assert!(e.with_row(mid, |_| ()).is_some());
-    assert!(pages.load(Ordering::SeqCst) <= 3, "read {} pages", pages.load(Ordering::SeqCst));
+    assert!(
+        pages.load(Ordering::SeqCst) <= 3,
+        "read {} pages",
+        pages.load(Ordering::SeqCst)
+    );
 }
 
 #[test]
@@ -63,7 +75,11 @@ fn row_lookup_never_blocks_on_slow_backend() {
         let _ = e.with_row(i * 50, |_| ());
         let _ = e.formatted(i);
     }
-    assert!(t.elapsed() < Duration::from_millis(100), "UI calls took {:?}", t.elapsed());
+    assert!(
+        t.elapsed() < Duration::from_millis(100),
+        "UI calls took {:?}",
+        t.elapsed()
+    );
 }
 
 #[test]
@@ -84,7 +100,9 @@ fn streamed_logs_grow_until_complete() {
     backend.counted = false;
     let (e, rx) = engine(backend);
     e.open(LogId::Channel("Analytic".into()));
-    wait_for(&rx, |n| matches!(n, Notice::CountChanged { complete: true, .. }));
+    wait_for(&rx, |n| {
+        matches!(n, Notice::CountChanged { complete: true, .. })
+    });
     assert_eq!(e.count(), (1000, true));
 }
 
@@ -95,7 +113,10 @@ fn formatting_happens_after_row_is_loaded() {
     wait_for(&rx, |n| matches!(n, Notice::PageReady { .. }));
     assert!(e.formatted(3).is_none());
     wait_for(&rx, |n| matches!(n, Notice::Formatted { index: 3, .. }));
-    assert_eq!(e.formatted(3).unwrap().message, format!("Event {}", fake_row(3).event_id));
+    assert_eq!(
+        e.formatted(3).unwrap().message,
+        format!("Event {}", fake_row(3).event_id)
+    );
 }
 
 #[test]
@@ -113,5 +134,7 @@ fn details_arrive() {
     wait_for(&rx, |n| matches!(n, Notice::PageReady { .. }));
     e.request_details(2);
     let n = wait_for(&rx, |n| matches!(n, Notice::Details { .. }));
-    assert!(matches!(n, Notice::Details { index: 2, xml: Ok(x), .. } if x.contains("EventRecordID")));
+    assert!(
+        matches!(n, Notice::Details { index: 2, xml: Ok(x), .. } if x.contains("EventRecordID"))
+    );
 }

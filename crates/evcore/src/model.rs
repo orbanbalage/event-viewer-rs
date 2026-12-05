@@ -117,16 +117,30 @@ pub struct LogNode {
 
 impl LogNode {
     pub fn folder(label: impl Into<String>) -> Self {
-        LogNode { label: label.into(), log: None, enabled: true, children: Vec::new() }
+        LogNode {
+            label: label.into(),
+            log: None,
+            enabled: true,
+            children: Vec::new(),
+        }
     }
 
     pub fn leaf(label: impl Into<String>, log: LogId, enabled: bool) -> Self {
-        LogNode { label: label.into(), log: Some(log), enabled, children: Vec::new() }
+        LogNode {
+            label: label.into(),
+            log: Some(log),
+            enabled,
+            children: Vec::new(),
+        }
     }
 
     /// Finds or creates a child folder with this label.
     pub fn folder_mut(&mut self, label: &str) -> &mut LogNode {
-        if let Some(i) = self.children.iter().position(|c| c.log.is_none() && c.label == label) {
+        if let Some(i) = self
+            .children
+            .iter()
+            .position(|c| c.log.is_none() && c.label == label)
+        {
             return &mut self.children[i];
         }
         self.children.push(LogNode::folder(label));
@@ -136,7 +150,8 @@ impl LogNode {
     /// Sorts folders before logs, each alphabetically, recursively.
     pub fn sort(&mut self) {
         self.children.sort_by(|a, b| {
-            (a.log.is_some(), a.label.to_lowercase()).cmp(&(b.log.is_some(), b.label.to_lowercase()))
+            (a.log.is_some(), a.label.to_lowercase())
+                .cmp(&(b.log.is_some(), b.label.to_lowercase()))
         });
         for c in &mut self.children {
             c.sort();
@@ -162,7 +177,8 @@ pub fn channel_path(name: &str) -> Vec<String> {
         Some((p, c)) => (p, Some(c)),
         None => (name, None),
     };
-    let mut parts: Vec<String> = if channel.is_some() && publisher.starts_with("Microsoft-Windows-") {
+    let mut parts: Vec<String> = if channel.is_some() && publisher.starts_with("Microsoft-Windows-")
+    {
         let rest = &publisher["Microsoft-Windows-".len()..];
         vec!["Microsoft".into(), "Windows".into(), rest.into()]
     } else if channel.is_some() && publisher.starts_with("Microsoft-") {
@@ -193,7 +209,14 @@ pub fn filetime_to_utc(ft: u64) -> (i64, u32, u32, u32, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d, (rem / 3600) as u32, (rem % 3600 / 60) as u32, (rem % 60) as u32)
+    (
+        y,
+        m,
+        d,
+        (rem / 3600) as u32,
+        (rem % 3600 / 60) as u32,
+        (rem % 60) as u32,
+    )
 }
 
 #[cfg(test)]
@@ -206,17 +229,29 @@ mod tests {
             channel_path("Microsoft-Windows-PowerShell/Operational"),
             ["Microsoft", "Windows", "PowerShell", "Operational"]
         );
-        assert_eq!(channel_path("Microsoft-Client-Licensing-Platform/Admin"), ["Microsoft", "Client-Licensing-Platform", "Admin"]);
+        assert_eq!(
+            channel_path("Microsoft-Client-Licensing-Platform/Admin"),
+            ["Microsoft", "Client-Licensing-Platform", "Admin"]
+        );
         assert_eq!(channel_path("Windows PowerShell"), ["Windows PowerShell"]);
-        assert_eq!(channel_path("OpenSSH/Operational"), ["OpenSSH", "Operational"]);
+        assert_eq!(
+            channel_path("OpenSSH/Operational"),
+            ["OpenSSH", "Operational"]
+        );
     }
 
     #[test]
     fn levels_map_like_builtin_viewer() {
         assert_eq!(Level::from_raw(0, 0), Level::Information);
         assert_eq!(Level::from_raw(2, 0), Level::Error);
-        assert_eq!(Level::from_raw(0, KEYWORD_AUDIT_SUCCESS), Level::AuditSuccess);
-        assert_eq!(Level::from_raw(0, KEYWORD_AUDIT_FAILURE | 0x8000), Level::AuditFailure);
+        assert_eq!(
+            Level::from_raw(0, KEYWORD_AUDIT_SUCCESS),
+            Level::AuditSuccess
+        );
+        assert_eq!(
+            Level::from_raw(0, KEYWORD_AUDIT_FAILURE | 0x8000),
+            Level::AuditFailure
+        );
     }
 
     #[test]
@@ -229,7 +264,8 @@ mod tests {
     #[test]
     fn tree_sorts_folders_first() {
         let mut root = LogNode::folder("root");
-        root.children.push(LogNode::leaf("b", LogId::Channel("b".into()), true));
+        root.children
+            .push(LogNode::leaf("b", LogId::Channel("b".into()), true));
         root.folder_mut("Z");
         root.folder_mut("A");
         root.sort();

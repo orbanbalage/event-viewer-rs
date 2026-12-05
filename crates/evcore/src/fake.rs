@@ -2,8 +2,8 @@
 
 use crate::backend::{Backend, Error, OpenLog, Result};
 use crate::model::{Formatted, Level, LogId, LogNode, RowData};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub struct FakeBackend {
@@ -16,7 +16,12 @@ pub struct FakeBackend {
 
 impl FakeBackend {
     pub fn new(rows: u64) -> Self {
-        FakeBackend { rows, counted: true, page_delay: Duration::ZERO, pages_read: Arc::default() }
+        FakeBackend {
+            rows,
+            counted: true,
+            page_delay: Duration::ZERO,
+            pages_read: Arc::default(),
+        }
     }
 }
 
@@ -64,7 +69,11 @@ impl Backend for FakeBackend {
     fn enumerate(&self) -> Result<LogNode> {
         let mut root = LogNode::folder("Event Viewer");
         let win = root.folder_mut("Windows Logs");
-        win.children.push(LogNode::leaf("Application", LogId::Channel("Application".into()), true));
+        win.children.push(LogNode::leaf(
+            "Application",
+            LogId::Channel("Application".into()),
+            true,
+        ));
         root.sort();
         Ok(root)
     }
@@ -81,9 +90,15 @@ impl OpenLog for FakeLog {
         Ok((first..end).map(fake_row).collect())
     }
     fn format(&self, row: &RowData) -> Result<Formatted> {
-        Ok(Formatted { task_category: format!("Task {}", row.task), message: format!("Event {}", row.event_id) })
+        Ok(Formatted {
+            task_category: format!("Task {}", row.task),
+            message: format!("Event {}", row.event_id),
+        })
     }
     fn details_xml(&self, row: &RowData) -> Result<String> {
-        Ok(format!("<Event><System><EventRecordID>{}</EventRecordID></System></Event>", row.record_id))
+        Ok(format!(
+            "<Event><System><EventRecordID>{}</EventRecordID></System></Event>",
+            row.record_id
+        ))
     }
 }

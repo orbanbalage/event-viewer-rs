@@ -14,7 +14,10 @@ pub struct Error {
 
 impl Error {
     pub fn new(message: impl Into<String>) -> Self {
-        Error { code: None, message: message.into() }
+        Error {
+            code: None,
+            message: message.into(),
+        }
     }
 
     pub fn win32(code: u32, context: &str) -> Self {
@@ -23,7 +26,10 @@ impl Error {
             2 | 15007 => format!("{context}: the log was not found."),
             _ => format!("{context}: Windows error {code}."),
         };
-        Error { code: Some(code), message }
+        Error {
+            code: Some(code),
+            message,
+        }
     }
 
     pub fn is_access_denied(&self) -> bool {
