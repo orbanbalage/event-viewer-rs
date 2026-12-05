@@ -411,11 +411,6 @@ impl OpenLog for ClassicLog {
         Ok(Formatted {
             task_category,
             message,
-            user: row
-                .user_sid
-                .as_deref()
-                .map(crate::account::account_name)
-                .unwrap_or_default(),
         })
     }
 

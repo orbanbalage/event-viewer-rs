@@ -93,7 +93,6 @@ impl OpenLog for FakeLog {
         Ok(Formatted {
             task_category: format!("Task {}", row.task),
             message: format!("Event {}", row.event_id),
-            user: String::new(),
         })
     }
     fn details_xml(&self, row: &RowData) -> Result<String> {

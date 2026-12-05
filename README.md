@@ -8,17 +8,7 @@ Goals:
 - The UI never freezes while logs load: all querying and formatting happens off the UI thread.
 - Inspired by the architecture of the old, very fast NT/2000/XP `eventvwr.exe`.
 
-Status: MVP working; benchmarking and polish in progress.
-
-Using it:
-
-- Click a log in the tree. Rows appear as soon as the first page is read; scrolling reads more in the background.
-- Click the Date and Time header to switch between newest first and oldest first.
-- Drag the gaps between the panes to resize them.
-- When new events arrive, the status bar says so; press F5 to show them.
-- View > Show XML switches the detail pane to the event's XML.
-
-More: See [docs/plan.md](docs/plan.md) and [docs/architecture.md](docs/architecture.md).
+Status: MVP in progress. See [docs/plan.md](docs/plan.md) and [docs/architecture.md](docs/architecture.md).
 
 ## Layout
 
