@@ -25,3 +25,20 @@ jobs:
           $log = Join-Path $env:TEMP 'event-viewer-rs-crash.log'
           if (Test-Path $log) { Get-Content $log; exit 1 }
           exit $p.ExitCode
+
+  benchmark:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p evcore --bin evbench
+      - name: Create a 300k-event test log
+        shell: powershell
+        run: .\scripts\make-bench-log.ps1 -Count 300000
+      - name: Run benchmark
+        shell: pwsh
+        run: |
+          $out = & target\release\evbench.exe System Application EvBench
+          $out | Write-Host
+          "## Reader benchmark (GitHub windows-latest runner)" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          $out | Out-File $env:GITHUB_STEP_SUMMARY -Append
