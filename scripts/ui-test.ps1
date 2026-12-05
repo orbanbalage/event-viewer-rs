@@ -150,14 +150,14 @@ try {
     $script:main = [IntPtr]::Zero
     while ($script:main -eq [IntPtr]::Zero -and $sw.Elapsed.TotalSeconds -lt 20) {
         Start-Sleep -Milliseconds 200
-        $script:main = [W]::FindWindowEx([IntPtr]::Zero, [IntPtr]::Zero, 'EventViewerRsMain', $null)
+        $script:main = [W]::FindWindowEx([IntPtr]::Zero, [IntPtr]::Zero, 'EventViewerRsMain', [NullString]::Value)
     }
     if ($script:main -eq [IntPtr]::Zero) { throw 'main window did not appear' }
     [W]::SetForegroundWindow($script:main) | Out-Null
-    $script:tree = [W]::FindWindowEx($script:main, [IntPtr]::Zero, 'SysTreeView32', $null)
-    $script:list = [W]::FindWindowEx($script:main, [IntPtr]::Zero, 'SysListView32', $null)
-    $script:edit = [W]::FindWindowEx($script:main, [IntPtr]::Zero, 'Edit', $null)
-    $script:status = [W]::FindWindowEx($script:main, [IntPtr]::Zero, 'msctls_statusbar32', $null)
+    $script:tree = [W]::FindWindowEx($script:main, [IntPtr]::Zero, 'SysTreeView32', [NullString]::Value)
+    $script:list = [W]::FindWindowEx($script:main, [IntPtr]::Zero, 'SysListView32', [NullString]::Value)
+    $script:edit = [W]::FindWindowEx($script:main, [IntPtr]::Zero, 'Edit', [NullString]::Value)
+    $script:status = [W]::FindWindowEx($script:main, [IntPtr]::Zero, 'msctls_statusbar32', [NullString]::Value)
     $header = [W]::SendMessage($script:list, 0x101F, [IntPtr]::Zero, [IntPtr]::Zero)   # LVM_GETHEADER
 
     # 1. Rows appear.
