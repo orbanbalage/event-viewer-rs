@@ -23,6 +23,12 @@ use windows::core::{PCWSTR, PWSTR, w};
 
 const WM_APP_NOTICE: u32 = WM_APP + 1;
 
+/// `--smoke-test`: open the default log, wait for rows to appear, close, and exit 0 (or 2 if no rows appeared).
+/// CI runs this to catch crashes at launch and at exit.
+static SMOKE_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ROWS_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const SMOKE_TIMER: usize = 1;
+
 const ID_TREE: usize = 100;
 const ID_LIST: usize = 101;
 const ID_DETAIL: usize = 102;
@@ -88,6 +94,9 @@ fn backends(use_classic: bool) -> Vec<Arc<dyn Backend>> {
 }
 
 pub fn run() {
+    install_panic_hook();
+    let smoke = std::env::args().any(|a| a == "--smoke-test");
+    SMOKE_TEST.store(smoke, std::sync::atomic::Ordering::SeqCst);
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let icc = INITCOMMONCONTROLSEX {
@@ -132,6 +141,9 @@ pub fn run() {
         create_children(hwnd, instance, menu);
         let _ = ShowWindow(hwnd, SW_SHOWDEFAULT);
 
+        if smoke {
+            SetTimer(Some(hwnd), SMOKE_TIMER, 15_000, None);
+        }
         let accel = CreateAcceleratorTableW(&[ACCEL {
             fVirt: FVIRTKEY,
             key: VK_F5.0,
@@ -155,6 +167,11 @@ pub fn run() {
             DispatchMessageW(&msg);
         }
         // Exit without joining workers: one may be inside a slow Event Log call, and the process is ending anyway.
+        if SMOKE_TEST.load(std::sync::atomic::Ordering::SeqCst) {
+            let ok = ROWS_SHOWN.load(std::sync::atomic::Ordering::SeqCst);
+            eprintln!("smoke test: rows shown = {ok}");
+            std::process::exit(if ok { 0 } else { 2 });
+        }
         std::process::exit(0);
     }
 }
@@ -564,6 +581,25 @@ fn handle_notices(a: &App) {
                 len,
             } if generation == current && len > 0 => {
                 redraw_items(a, first, first + len as u64 - 1);
+                if first == 0
+                    && SMOKE_TEST.load(std::sync::atomic::Ordering::SeqCst)
+                    && !ROWS_SHOWN.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    // Exercise selection and the detail pane too.
+                    let item = LVITEMW {
+                        stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+                        state: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+                        ..Default::default()
+                    };
+                    unsafe {
+                        SendMessageW(
+                            a.list,
+                            LVM_SETITEMSTATE,
+                            Some(WPARAM(0)),
+                            Some(LPARAM(&item as *const _ as isize)),
+                        );
+                    }
+                }
                 if a.selected
                     .get()
                     .is_some_and(|s| s >= first && s < first + len as u64)
@@ -839,6 +875,15 @@ fn open_classic_viewer() {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // A panic must not unwind into Windows (that aborts the process with 0xC0000409). Catch it here; the panic
+    // hook has already logged and reported it.
+    match std::panic::catch_unwind(|| unsafe { handle_message(hwnd, msg, wparam, lparam) }) {
+        Ok(r) => r,
+        Err(_) => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_SIZE => {
             layout(hwnd);
@@ -854,10 +899,61 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with_app(handle_notices);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == SMOKE_TIMER => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+/// Path of the crash log: `%TEMP%\event-viewer-rs-crash.log`.
+fn crash_log_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("event-viewer-rs-crash.log")
+}
+
+/// Writes every panic (with a backtrace) to the crash log, and tells the user once, since a GUI app has no console.
+fn install_panic_hook() {
+    static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_string();
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let report = format!(
+            "event-viewer-rs {} panicked on thread '{thread}':\n{info}\n\nBacktrace:\n{backtrace}\n\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        let path = crash_log_path();
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            use std::io::Write;
+            let _ = f.write_all(report.as_bytes());
+        }
+        eprintln!("{report}");
+        if !SHOWN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let text = wide(&format!(
+                "Something went wrong: {info}\n\nDetails were saved to:\n{}\n\nPlease send that file.",
+                path.display()
+            ));
+            unsafe {
+                MessageBoxW(
+                    None,
+                    PCWSTR(text.as_ptr()),
+                    w!("event-viewer-rs"),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
+    }));
 }

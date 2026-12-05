@@ -16,4 +16,12 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo build --release
-      - run: cargo test
+      - run: cargo test --workspace -- --nocapture
+      - name: Smoke test the app (launch, show rows, close)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath target\release\event-viewer-rs.exe -ArgumentList '--smoke-test' -PassThru -Wait
+          Write-Host "exit code: $($p.ExitCode)"
+          $log = Join-Path $env:TEMP 'event-viewer-rs-crash.log'
+          if (Test-Path $log) { Get-Content $log; exit 1 }
+          exit $p.ExitCode

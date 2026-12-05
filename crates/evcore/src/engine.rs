@@ -313,12 +313,14 @@ impl Engine {
 }
 
 impl Drop for Engine {
+    /// Tells workers to stop and returns without waiting for them.
+    ///
+    /// Joining could block the caller while a worker is inside a slow Event Log call, and during process exit
+    /// worker threads are already gone, where `join` would panic.
     fn drop(&mut self) {
         self.inner.lock().shutdown = true;
         self.inner.wake.notify_all();
-        for w in self.workers.drain(..) {
-            let _ = w.join();
-        }
+        self.workers.clear(); // detaches the threads
     }
 }
 
