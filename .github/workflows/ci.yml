@@ -31,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release -p evcore --bin evbench
+      - run: cargo build --release
       - name: Create a 300k-event test log
         shell: powershell
         run: .\scripts\make-bench-log.ps1 -Count 300000
@@ -42,3 +42,11 @@ jobs:
           $out | Write-Host
           "## Reader benchmark (GitHub windows-latest runner)" | Out-File $env:GITHUB_STEP_SUMMARY -Append
           $out | Out-File $env:GITHUB_STEP_SUMMARY -Append
+      - name: Compare with the built-in Event Viewer (launch to first rows)
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $out = .\scripts\compare-viewers.ps1 -Log EvBench -Runs 3 -TimeoutSeconds 180 | Out-String
+          Write-Host $out
+          "## Launch to first rows, 300k-event log" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          '```' + "`n" + $out + "`n" + '```' | Out-File $env:GITHUB_STEP_SUMMARY -Append
