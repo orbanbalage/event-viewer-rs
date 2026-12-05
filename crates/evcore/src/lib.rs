@@ -9,8 +9,6 @@ pub mod fake;
 pub mod model;
 
 #[cfg(windows)]
-pub mod account;
-#[cfg(windows)]
 pub mod classic;
 #[cfg(windows)]
 pub mod modern;
