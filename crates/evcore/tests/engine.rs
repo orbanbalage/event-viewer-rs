@@ -138,3 +138,16 @@ fn details_arrive() {
         matches!(n, Notice::Details { index: 2, xml: Ok(x), .. } if x.contains("EventRecordID"))
     );
 }
+
+#[test]
+fn no_new_events_notice_when_count_is_unchanged() {
+    let (e, rx) = engine(FakeBackend::new(100));
+    e.open(LogId::Channel("Application".into()));
+    wait_for(&rx, |n| matches!(n, Notice::PageReady { .. }));
+    e.check_for_new_events();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        rx.try_iter()
+            .all(|n| !matches!(n, Notice::NewEvents { .. }))
+    );
+}
