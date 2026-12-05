@@ -104,12 +104,23 @@ try {
     if (-not $script:win) { throw 'main window did not appear' }
     [Input]::SetForegroundWindow([IntPtr]$script:win.Current.NativeWindowHandle) | Out-Null
 
+    Write-Host ("window: '{0}' class={1} hwnd={2}" -f $script:win.Current.Name, $script:win.Current.ClassName, $script:win.Current.NativeWindowHandle)
+
     # 1. Rows appear.
     $row = $null
     while (-not $row -and $sw.Elapsed.TotalSeconds -lt 30) { $row = FirstRow; Start-Sleep -Milliseconds 200 }
     Start-Sleep -Seconds 1
     $before = if ($row) { RowTexts (FirstRow) } else { '' }
     Check 'rows appear' ([bool]$row) $before
+    Write-Host 'UI Automation tree (3 levels):'
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    function Dump($e, $depth) {
+        if ($depth -gt 3 -or -not $e) { return }
+        Write-Host (('  ' * $depth) + $e.Current.ControlType.ProgrammaticName + " '" + $e.Current.Name + "' class=" + $e.Current.ClassName)
+        $c = $walker.GetFirstChild($e); $n = 0
+        while ($c -and $n -lt 8) { Dump $c ($depth + 1); $c = $walker.GetNextSibling($c); $n++ }
+    }
+    Dump $script:win 0
     Shot '1-opened'
 
     # 2. Sort by date.
