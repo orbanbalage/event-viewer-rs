@@ -1,0 +1,20 @@
+//! UI-independent event log engine for event-viewer-rs.
+//!
+//! See `docs/architecture.md` for the design. In short: rows are read lazily, a page at a time, around what the
+//! user is looking at, and all reading and formatting happens on worker threads.
+
+pub mod backend;
+pub mod engine;
+pub mod fake;
+pub mod model;
+
+#[cfg(windows)]
+pub mod classic;
+#[cfg(windows)]
+pub mod modern;
+#[cfg(windows)]
+mod wide;
+
+pub use backend::{Backend, Error, OpenLog, Result};
+pub use engine::{Engine, Notice};
+pub use model::{Formatted, Level, LogId, LogNode, RowData};
