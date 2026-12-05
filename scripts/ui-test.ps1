@@ -5,11 +5,12 @@
   Run in Windows PowerShell 5.1 from the repository root, after `cargo build --release`. Writing the test event
   needs administrator rights. Checks:
     1. rows appear;
-    2. clicking the Date and Time header reverses the order;
+    2. the Date and Time header shows a sort arrow, and clicking it reverses the order;
     3. dragging the gap between the tree and the list moves the list;
     4. dragging the gap between the list and the detail pane moves the detail pane;
     5. a new event in the open log shows "new event" in the status bar within 15 s.
-  Saves a screenshot after each step to -OutDir. Exits 1 if any check fails.
+  Reads the controls with plain Win32 messages (UI Automation sees them only as panes), moves the real mouse,
+  and saves a screenshot after each step to -OutDir. Exits 1 if any check fails.
 #>
 param(
     [string]$Log = 'Application',
@@ -17,21 +18,94 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
+Add-Type -AssemblyName System.Drawing
 Add-Type @'
 using System;
+using System.Text;
 using System.Runtime.InteropServices;
-public static class Input {
+
+public static class W {
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern IntPtr VirtualAllocEx(IntPtr p, IntPtr a, UIntPtr size, uint type, uint protect);
+    [DllImport("kernel32.dll")] static extern bool VirtualFreeEx(IntPtr p, IntPtr a, UIntPtr size, uint type);
+    [DllImport("kernel32.dll")] static extern bool WriteProcessMemory(IntPtr p, IntPtr a, byte[] b, UIntPtr n, out UIntPtr w);
+    [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr p, IntPtr a, byte[] b, UIntPtr n, out UIntPtr r);
     public const uint DOWN = 0x0002, UP = 0x0004;
+
+    // Sends a message whose lParam points to `input` (copied into the target process) and returns `outLen` bytes
+    // read back from the same buffer.
+    public static byte[] Remote(IntPtr hwnd, uint msg, IntPtr wparam, byte[] input, int outLen) {
+        uint pid; GetWindowThreadProcessId(hwnd, out pid);
+        IntPtr proc = OpenProcess(0x0008 | 0x0010 | 0x0020 | 0x0400, false, pid);
+        int size = Math.Max(input.Length, outLen);
+        IntPtr mem = VirtualAllocEx(proc, IntPtr.Zero, (UIntPtr)size, 0x3000, 0x04);
+        try {
+            UIntPtr n;
+            // Pointers inside the input are relative to the buffer start; callers mark them with FixUp.
+            foreach (int off in fixups) {
+                long rel = BitConverter.ToInt64(input, off);
+                Array.Copy(BitConverter.GetBytes(mem.ToInt64() + rel), 0, input, off, 8);
+            }
+            WriteProcessMemory(proc, mem, input, (UIntPtr)input.Length, out n);
+            SendMessage(hwnd, msg, wparam, mem);
+            byte[] output = new byte[outLen];
+            ReadProcessMemory(proc, mem, output, (UIntPtr)outLen, out n);
+            return output;
+        } finally {
+            fixups.Clear();
+            VirtualFreeEx(proc, mem, UIntPtr.Zero, 0x8000);
+            CloseHandle(proc);
+        }
+    }
+    static System.Collections.Generic.List<int> fixups = new System.Collections.Generic.List<int>();
+
+    static string Utf16(byte[] b, int offset) {
+        string s = Encoding.Unicode.GetString(b, offset, b.Length - offset);
+        int z = s.IndexOf('\0');
+        return z >= 0 ? s.Substring(0, z) : s;
+    }
+
+    // LVM_GETITEMTEXTW with a 64-bit LVITEMW (88 bytes) followed by a text buffer at offset 128.
+    public static string ItemText(IntPtr list, int item, int sub) {
+        byte[] b = new byte[128 + 1024];
+        Array.Copy(BitConverter.GetBytes(sub), 0, b, 8, 4);
+        Array.Copy(BitConverter.GetBytes(128L), 0, b, 24, 8); fixups.Add(24);
+        Array.Copy(BitConverter.GetBytes(511), 0, b, 32, 4);
+        return Utf16(Remote(list, 0x1073, (IntPtr)item, b, b.Length), 128);
+    }
+
+    // SB_GETTEXTW for one status bar part.
+    public static string StatusPart(IntPtr sb, int part) {
+        return Utf16(Remote(sb, 0x040D, (IntPtr)part, new byte[2048], 2048), 0);
+    }
+
+    // HDM_GETITEMRECT, in header client coordinates.
+    public static RECT HeaderItemRect(IntPtr header, int index) {
+        byte[] b = Remote(header, 0x1207, (IntPtr)index, new byte[16], 16);
+        RECT r; r.Left = BitConverter.ToInt32(b, 0); r.Top = BitConverter.ToInt32(b, 4);
+        r.Right = BitConverter.ToInt32(b, 8); r.Bottom = BitConverter.ToInt32(b, 12);
+        return r;
+    }
+
+    // HDM_GETITEMW with mask HDI_FORMAT; returns fmt (offset 28 in the 64-bit HDITEMW).
+    public static int HeaderFormat(IntPtr header, int index) {
+        byte[] b = new byte[72];
+        Array.Copy(BitConverter.GetBytes(0x0004), 0, b, 0, 4);
+        return BitConverter.ToInt32(Remote(header, 0x120B, (IntPtr)index, b, 72), 28);
+    }
 }
 '@
 
-$UIA = [System.Windows.Automation.AutomationElement]
-$Scope = [System.Windows.Automation.TreeScope]
-$CT = [System.Windows.Automation.ControlType]
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $failures = @()
 
@@ -39,135 +113,99 @@ function Check($name, $ok, $detail) {
     if ($ok) { Write-Host "PASS  $name  $detail" } else { Write-Host "FAIL  $name  $detail"; $script:failures += $name }
 }
 
+function Rect($h) { $r = New-Object W+RECT; [W]::GetWindowRect($h, [ref]$r) | Out-Null; return $r }
+
 function Shot($name) {
-    $r = $script:win.Current.BoundingRectangle
-    $bmp = New-Object System.Drawing.Bitmap ([int]$r.Width), ([int]$r.Height)
+    $r = Rect $script:main
+    $bmp = New-Object System.Drawing.Bitmap ($r.Right - $r.Left), ($r.Bottom - $r.Top)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen([int]$r.X, [int]$r.Y, 0, 0, $bmp.Size)
+    $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
     $bmp.Save((Join-Path $OutDir "$name.png"), [System.Drawing.Imaging.ImageFormat]::Png)
     $g.Dispose(); $bmp.Dispose()
 }
 
-function Find($root, $type, $name) {
-    $c = New-Object System.Windows.Automation.PropertyCondition($UIA::ControlTypeProperty, $type)
-    if ($name) {
-        $n = New-Object System.Windows.Automation.PropertyCondition($UIA::NameProperty, $name)
-        $c = New-Object System.Windows.Automation.AndCondition($c, $n)
-    }
-    return $root.FindFirst($Scope::Descendants, $c)
-}
-
-function RowTexts($row) {
-    $all = $row.FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-    return (@($row.Current.Name) + @($all | ForEach-Object { $_.Current.Name })) -join ' | '
-}
-
-function FirstRow {
-    $list = Find $script:win $CT::List $null
-    if (-not $list) { return $null }
-    $c = New-Object System.Windows.Automation.PropertyCondition($UIA::ControlTypeProperty, $CT::DataItem)
-    return $list.FindFirst($Scope::Children, $c)
-}
-
-function StatusText {
-    $sb = Find $script:win $CT::StatusBar $null
-    if (-not $sb) { return '' }
-    $all = $sb.FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-    return (@($sb.Current.Name) + @($all | ForEach-Object { $_.Current.Name })) -join ' | '
-}
+function Row0 { return ((0..3) | ForEach-Object { [W]::ItemText($script:list, 0, $_) }) -join ' | ' }
+function Status { return ((0..2) | ForEach-Object { [W]::StatusPart($script:status, $_) }) -join ' | ' }
 
 function Drag($x, $y, $dx, $dy) {
-    [Input]::SetCursorPos([int]$x, [int]$y) | Out-Null; Start-Sleep -Milliseconds 150
-    [Input]::mouse_event([Input]::DOWN, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 150
+    [W]::SetCursorPos([int]$x, [int]$y) | Out-Null; Start-Sleep -Milliseconds 150
+    [W]::mouse_event([W]::DOWN, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 150
     for ($i = 1; $i -le 10; $i++) {
-        [Input]::SetCursorPos([int]($x + $dx * $i / 10), [int]($y + $dy * $i / 10)) | Out-Null
+        [W]::SetCursorPos([int]($x + $dx * $i / 10), [int]($y + $dy * $i / 10)) | Out-Null
         Start-Sleep -Milliseconds 30
     }
-    [Input]::mouse_event([Input]::UP, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 300
+    [W]::mouse_event([W]::UP, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 300
 }
 
 function Click($x, $y) {
-    [Input]::SetCursorPos([int]$x, [int]$y) | Out-Null; Start-Sleep -Milliseconds 100
-    [Input]::mouse_event([Input]::DOWN, 0, 0, 0, [UIntPtr]::Zero)
-    [Input]::mouse_event([Input]::UP, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 500
+    [W]::SetCursorPos([int]$x, [int]$y) | Out-Null; Start-Sleep -Milliseconds 100
+    [W]::mouse_event([W]::DOWN, 0, 0, 0, [UIntPtr]::Zero)
+    [W]::mouse_event([W]::UP, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 700
 }
 
 $exe = Join-Path $PSScriptRoot '..\target\release\event-viewer-rs.exe'
 $p = Start-Process -FilePath $exe -ArgumentList '--log', $Log -PassThru
 try {
-    $cond = New-Object System.Windows.Automation.PropertyCondition($UIA::ProcessIdProperty, $p.Id)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $script:win = $null
-    while (-not $script:win -and $sw.Elapsed.TotalSeconds -lt 20) {
-        $script:win = $UIA::RootElement.FindFirst($Scope::Children, $cond); Start-Sleep -Milliseconds 200
+    $script:main = [IntPtr]::Zero
+    while ($script:main -eq [IntPtr]::Zero -and $sw.Elapsed.TotalSeconds -lt 20) {
+        Start-Sleep -Milliseconds 200
+        $script:main = [W]::FindWindowEx([IntPtr]::Zero, [IntPtr]::Zero, 'EventViewerRsMain', $null)
     }
-    if (-not $script:win) { throw 'main window did not appear' }
-    [Input]::SetForegroundWindow([IntPtr]$script:win.Current.NativeWindowHandle) | Out-Null
-
-    Write-Host ("window: '{0}' class={1} hwnd={2}" -f $script:win.Current.Name, $script:win.Current.ClassName, $script:win.Current.NativeWindowHandle)
+    if ($script:main -eq [IntPtr]::Zero) { throw 'main window did not appear' }
+    [W]::SetForegroundWindow($script:main) | Out-Null
+    $script:tree = [W]::FindWindowEx($script:main, [IntPtr]::Zero, 'SysTreeView32', $null)
+    $script:list = [W]::FindWindowEx($script:main, [IntPtr]::Zero, 'SysListView32', $null)
+    $script:edit = [W]::FindWindowEx($script:main, [IntPtr]::Zero, 'Edit', $null)
+    $script:status = [W]::FindWindowEx($script:main, [IntPtr]::Zero, 'msctls_statusbar32', $null)
+    $header = [W]::SendMessage($script:list, 0x101F, [IntPtr]::Zero, [IntPtr]::Zero)   # LVM_GETHEADER
 
     # 1. Rows appear.
-    $row = $null
-    while (-not $row -and $sw.Elapsed.TotalSeconds -lt 30) { $row = FirstRow; Start-Sleep -Milliseconds 200 }
-    Start-Sleep -Seconds 1
-    $before = if ($row) { RowTexts (FirstRow) } else { '' }
-    Check 'rows appear' ([bool]$row) $before
-    Write-Host 'UI Automation tree (3 levels):'
-    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
-    function Dump($e, $depth) {
-        if ($depth -gt 3 -or -not $e) { return }
-        Write-Host (('  ' * $depth) + $e.Current.ControlType.ProgrammaticName + " '" + $e.Current.Name + "' class=" + $e.Current.ClassName)
-        $c = $walker.GetFirstChild($e); $n = 0
-        while ($c -and $n -lt 8) { Dump $c ($depth + 1); $c = $walker.GetNextSibling($c); $n++ }
+    $before = ''
+    while ($sw.Elapsed.TotalSeconds -lt 30) {
+        $before = Row0
+        if ($before -match '\d' -and $before -notmatch 'Loading') { break }
+        Start-Sleep -Milliseconds 200
     }
-    Dump $script:win 0
+    Start-Sleep -Milliseconds 500
+    $before = Row0
+    Check 'rows appear' ($before -match '\d' -and $before -notmatch 'Loading') "row 0: $before; status: $(Status)"
     Shot '1-opened'
 
     # 2. Sort by date.
-    $header = Find $script:win $CT::HeaderItem 'Date and Time'
-    if ($header) {
-        $r = $header.Current.BoundingRectangle
-        Click ($r.X + $r.Width / 2) ($r.Y + $r.Height / 2)
-        Start-Sleep -Seconds 1
-        $after = RowTexts (FirstRow)
-        Check 'date sort reverses the order' ($after -ne $before) "first row now: $after"
-        Shot '2-oldest-first'
-        Click ($r.X + $r.Width / 2) ($r.Y + $r.Height / 2)
-        Start-Sleep -Seconds 1
-        $back = RowTexts (FirstRow)
-        Check 'second click restores newest first' ($back -eq $before) "first row now: $back"
-    } else {
-        Check 'date sort reverses the order' $false 'no "Date and Time" header item found'
-    }
+    $fmt = [W]::HeaderFormat($header, 1)
+    Check 'Date and Time shows a sort arrow' (($fmt -band 0x0600) -ne 0) ('fmt=0x{0:X}' -f $fmt)
+    $hr = [W]::HeaderItemRect($header, 1)
+    $hw = Rect $header
+    $cx = $hw.Left + ($hr.Left + $hr.Right) / 2; $cy = $hw.Top + ($hr.Top + $hr.Bottom) / 2
+    Click $cx $cy
+    $after = Row0
+    Check 'clicking Date and Time reverses the order' ($after -ne $before) "row 0 now: $after; status: $(Status)"
+    Shot '2-oldest-first'
+    Click $cx $cy
+    $back = Row0
+    Check 'clicking again restores newest first' ($back -eq $before) "row 0 now: $back"
 
-    # 3/4. Splitters.
-    $list = Find $script:win $CT::List $null
-    $tree = Find $script:win $CT::Tree $null
-    $lr = $list.Current.BoundingRectangle
-    $tr = $tree.Current.BoundingRectangle
-    $gapX = ($tr.Right + $lr.Left) / 2
-    Drag $gapX ($lr.Y + 100) 120 0
-    $lr2 = (Find $script:win $CT::List $null).Current.BoundingRectangle
-    Check 'vertical splitter moves the list' ([math]::Abs($lr2.Left - $lr.Left) -gt 60) "list left $($lr.Left) -> $($lr2.Left)"
+    # 3. Vertical splitter.
+    $tr = Rect $script:tree; $lr = Rect $script:list
+    Drag (($tr.Right + $lr.Left) / 2) ($lr.Top + 100) 120 0
+    $lr2 = Rect $script:list
+    Check 'vertical splitter moves the list' ([math]::Abs($lr2.Left - $lr.Left) -gt 60) "list left $($lr.Left) -> $($lr2.Left) (gap $($tr.Right)..$($lr.Left))"
     Shot '3-tree-wider'
 
-    $edit = Find $script:win $CT::Document $null
-    if (-not $edit) { $edit = Find $script:win $CT::Edit $null }
-    $er = $edit.Current.BoundingRectangle
-    $gapY = ($lr2.Bottom + $er.Top) / 2
-    Drag ($lr2.X + 200) $gapY 0 (-120)
-    $er2 = $edit.Current.BoundingRectangle
-    Check 'horizontal splitter moves the detail pane' ([math]::Abs($er2.Top - $er.Top) -gt 60) "detail top $($er.Top) -> $($er2.Top)"
+    # 4. Horizontal splitter.
+    $er = Rect $script:edit
+    Drag ($lr2.Left + 200) (($lr2.Bottom + $er.Top) / 2) 0 (-120)
+    $er2 = Rect $script:edit
+    Check 'horizontal splitter moves the detail pane' ([math]::Abs($er2.Top - $er.Top) -gt 60) "detail top $($er.Top) -> $($er2.Top) (gap $($lr2.Bottom)..$($er.Top))"
     Shot '4-list-shorter'
 
     # 5. New-event notice.
     & eventcreate.exe /l $Log /t information /so EvUiTest /id 1 /d "ui-test event" | Out-Null
-    $status = ''
+    $s = ''
     $t = [System.Diagnostics.Stopwatch]::StartNew()
-    while ($t.Elapsed.TotalSeconds -lt 15 -and $status -notmatch 'new event') {
-        Start-Sleep -Milliseconds 500; $status = StatusText
-    }
-    Check 'status bar reports the new event' ($status -match 'new event') "status: $status"
+    while ($t.Elapsed.TotalSeconds -lt 15 -and $s -notmatch 'new event') { Start-Sleep -Milliseconds 500; $s = Status }
+    Check 'status bar reports the new event' ($s -match 'new event') "status: $s (after $([int]$t.Elapsed.TotalSeconds) s)"
     Shot '5-new-event'
 }
 finally {
