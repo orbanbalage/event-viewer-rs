@@ -28,6 +28,35 @@ const WM_APP_NOTICE: u32 = WM_APP + 1;
 static SMOKE_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ROWS_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const SMOKE_TIMER: usize = 1;
+/// Process start, for `--timing`.
+static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Command line: `[--log NAME] [--timing] [--smoke-test]`.
+fn arg_value(name: &str) -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
+}
+
+/// With `--timing`, records how long after launch the first rows were ready, in
+/// `%TEMP%\event-viewer-rs-timing.txt` (and on stderr).
+fn report_first_rows(log: &str) {
+    if !TIMING.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let ms = START
+        .get()
+        .map(|s| s.elapsed().as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    let line = format!("event-viewer-rs log={log} first_rows_ms={ms:.1}\n");
+    eprint!("{line}");
+    let _ = std::fs::write(
+        std::env::temp_dir().join("event-viewer-rs-timing.txt"),
+        line,
+    );
+}
 
 const ID_TREE: usize = 100;
 const ID_LIST: usize = 101;
@@ -70,6 +99,8 @@ struct App {
     show_xml: Cell<bool>,
     /// Scratch buffer for `LVN_GETDISPINFO` text.
     cell_text: RefCell<Vec<u16>>,
+    /// The log opened at launch; selected in the tree once the tree arrives.
+    startup: RefCell<String>,
 }
 
 thread_local! {
@@ -94,7 +125,13 @@ fn backends(use_classic: bool) -> Vec<Arc<dyn Backend>> {
 }
 
 pub fn run() {
+    START.get_or_init(std::time::Instant::now);
     install_panic_hook();
+    TIMING.store(
+        std::env::args().any(|a| a == "--timing"),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let startup_log = arg_value("--log").unwrap_or_else(|| "Application".into());
     let smoke = std::env::args().any(|a| a == "--smoke-test");
     SMOKE_TEST.store(smoke, std::sync::atomic::Ordering::SeqCst);
     unsafe {
@@ -152,8 +189,10 @@ pub fn run() {
         .ok();
 
         with_app(|a| {
-            set_status(a, 2, "Loading the list of logs…");
+            *a.startup.borrow_mut() = startup_log.clone();
             a.engine.enumerate();
+            // Open the first log straight away, in parallel with listing logs (which can take a second or two).
+            open_log(a, LogId::Channel(startup_log.clone()));
         });
 
         let mut msg = MSG::default();
@@ -351,6 +390,7 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
             use_classic: Cell::new(false),
             show_xml: Cell::new(false),
             cell_text: RefCell::new(Vec::with_capacity(512)),
+            startup: RefCell::default(),
         };
         APP.with(|a| {
             let _ = a.set(app);
@@ -581,10 +621,23 @@ fn handle_notices(a: &App) {
                 len,
             } if generation == current && len > 0 => {
                 redraw_items(a, first, first + len as u64 - 1);
+                if first == 0 {
+                    let log = a
+                        .current
+                        .borrow()
+                        .as_ref()
+                        .map(|l| l.to_string())
+                        .unwrap_or_default();
+                    report_first_rows(&log);
+                }
                 if first == 0
                     && SMOKE_TEST.load(std::sync::atomic::Ordering::SeqCst)
                     && !ROWS_SHOWN.swap(true, std::sync::atomic::Ordering::SeqCst)
                 {
+                    // Close 2 s after rows appear (the 15 s timer is only a timeout).
+                    unsafe {
+                        SetTimer(Some(a.hwnd), SMOKE_TIMER, 2_000, None);
+                    }
                     // Exercise selection and the detail pane too.
                     let item = LVITEMW {
                         stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
@@ -648,8 +701,7 @@ fn populate_tree(a: &App, root: &LogNode) {
     }
     let mut first_log = None;
     insert_node(a, root, TVI_ROOT, 0, &mut first_log);
-    set_status(a, 2, "Select a log.");
-    // Open Application by default, like a quick start.
+    // Select the log opened at launch. It is already open, so selecting it doesn't reopen it.
     if let Some(item) = first_log {
         unsafe {
             SendMessageW(
@@ -704,7 +756,12 @@ fn insert_node(
         )
     };
     let item = HTREEITEM(item.0);
-    if first_log.is_none() && node.log.as_ref().is_some_and(|l| l.name() == "Application") {
+    if first_log.is_none()
+        && node
+            .log
+            .as_ref()
+            .is_some_and(|l| l.name().eq_ignore_ascii_case(&a.startup.borrow()))
+    {
         *first_log = Some(item);
     }
     for c in &node.children {
@@ -763,7 +820,9 @@ fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
             let index = nm.itemNew.lParam.0;
             if index > 0 {
                 let log = a.logs.borrow().get(index as usize - 1).cloned();
-                if let Some(log) = log {
+                // Compare in its own statement so the borrow ends before open_log borrows mutably.
+                let already_open = log.is_some() && *a.current.borrow() == log;
+                if let (Some(log), false) = (log, already_open) {
                     open_log(a, log);
                 }
             }
