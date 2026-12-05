@@ -1,0 +1,45 @@
+//! Date and time formatting in the user's locale and time zone, like the built-in viewer.
+
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows::Win32::Globalization::{
+    DATE_SHORTDATE, GetDateFormatEx, GetTimeFormatEx, TIME_FORMAT_FLAGS,
+};
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::core::PCWSTR;
+
+/// Formats a FILETIME (UTC) as local "short date long time", e.g. `05/12/2026 13:28:14`.
+pub fn local_date_time(filetime: u64) -> String {
+    unsafe {
+        let ft = FILETIME {
+            dwLowDateTime: filetime as u32,
+            dwHighDateTime: (filetime >> 32) as u32,
+        };
+        let mut utc = SYSTEMTIME::default();
+        let mut local = SYSTEMTIME::default();
+        if FileTimeToSystemTime(&ft, &mut utc).is_err()
+            || SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err()
+        {
+            return String::new();
+        }
+        let mut date = [0u16; 64];
+        let mut time = [0u16; 64];
+        let dn = GetDateFormatEx(
+            PCWSTR::null(),
+            DATE_SHORTDATE,
+            Some(&local),
+            PCWSTR::null(),
+            Some(&mut date),
+            PCWSTR::null(),
+        );
+        let tn = GetTimeFormatEx(
+            PCWSTR::null(),
+            TIME_FORMAT_FLAGS(0),
+            Some(&local),
+            PCWSTR::null(),
+            Some(&mut time),
+        );
+        let d = String::from_utf16_lossy(&date[..(dn.max(1) - 1) as usize]);
+        let t = String::from_utf16_lossy(&time[..(tn.max(1) - 1) as usize]);
+        format!("{d} {t}")
+    }
+}

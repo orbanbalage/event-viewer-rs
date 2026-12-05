@@ -139,13 +139,20 @@ impl State {
 }
 
 struct Inner {
-    backends: Vec<Arc<dyn Backend>>,
+    backends: Mutex<Vec<Arc<dyn Backend>>>,
     notify: Notify,
     state: Mutex<State>,
     wake: Condvar,
 }
 
 impl Inner {
+    fn backends(&self) -> Vec<Arc<dyn Backend>> {
+        self.backends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -164,7 +171,7 @@ impl Engine {
     ) -> Engine {
         assert!(!backends.is_empty(), "at least one backend");
         let inner = Arc::new(Inner {
-            backends,
+            backends: Mutex::new(backends),
             notify: Box::new(notify),
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
@@ -187,7 +194,12 @@ impl Engine {
         std::thread::Builder::new()
             .name("evcore-enumerate".into())
             .spawn(move || {
-                let tree = inner.backends.last().expect("backend").enumerate();
+                let tree = inner
+                    .backends()
+                    .last()
+                    .cloned()
+                    .expect("backend")
+                    .enumerate();
                 (inner.notify)(Notice::Tree(tree));
             })
             .expect("spawn enumerator");
@@ -288,14 +300,15 @@ impl Engine {
         self.inner.wake.notify_one();
     }
 
-    /// Name of the backend serving the open log.
-    pub fn backend_for(&self, log: &LogId) -> &'static str {
-        self.inner
+    /// Replaces the backends (e.g. when the user turns the Classic backend on or off).
+    /// Takes effect the next time a log is opened.
+    pub fn set_backends(&self, backends: Vec<Arc<dyn Backend>>) {
+        assert!(!backends.is_empty(), "at least one backend");
+        *self
+            .inner
             .backends
-            .iter()
-            .find(|b| b.supports(log))
-            .map(|b| b.name())
-            .unwrap_or("none")
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = backends;
     }
 }
 
@@ -386,7 +399,7 @@ fn run(inner: &Inner, job: Job, log: Option<Arc<dyn OpenLog>>) {
     let generation = job.generation;
     match job.kind {
         JobKind::Open(id) => {
-            let backend = inner.backends.iter().find(|b| b.supports(&id)).cloned();
+            let backend = inner.backends().into_iter().find(|b| b.supports(&id));
             let Some(backend) = backend else {
                 (inner.notify)(Notice::OpenFailed {
                     generation,
