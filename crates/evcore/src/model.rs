@@ -103,6 +103,8 @@ pub struct RowData {
 pub struct Formatted {
     pub task_category: String,
     pub message: String,
+    /// Account name for the event's user SID (`DOMAIN\\name`), empty if the event has no user.
+    pub user: String,
 }
 
 /// One node of the log tree shown on the left.
