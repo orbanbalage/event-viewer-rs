@@ -10,13 +10,15 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, CreateFontIndirectW, HBRUSH, HFONT};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_BTNFACE, CreateFontIndirectW, HBRUSH, HFONT, InvalidateRect, ScreenToClient,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_F5;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_F5};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
@@ -28,6 +30,9 @@ const WM_APP_NOTICE: u32 = WM_APP + 1;
 static SMOKE_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ROWS_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const SMOKE_TIMER: usize = 1;
+/// Checks every few seconds whether the open log has new events.
+const NEW_EVENTS_TIMER: usize = 2;
+const NEW_EVENTS_INTERVAL_MS: u32 = 5_000;
 /// Process start, for `--timing`.
 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 static TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -101,6 +106,25 @@ struct App {
     cell_text: RefCell<Vec<u16>>,
     /// The log opened at launch; selected in the tree once the tree arrives.
     startup: RefCell<String>,
+    /// Event count of the open log, once known. Sorting needs it to map list rows to log positions.
+    count: Cell<Option<u64>>,
+    /// Date column sorted oldest first (the default, like the built-in viewer, is newest first).
+    oldest_first: Cell<bool>,
+    /// Pane sizes as fractions of the window: tree width, and list height within the right side.
+    tree_frac: Cell<f64>,
+    list_frac: Cell<f64>,
+    /// Where the splitter gaps are, in client pixels (x of the vertical one, y of the horizontal one).
+    split_x: Cell<i32>,
+    split_y: Cell<i32>,
+    split_gap: Cell<i32>,
+    dragging: Cell<Drag>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Drag {
+    None,
+    Tree,
+    List,
 }
 
 thread_local! {
@@ -152,7 +176,7 @@ pub fn run() {
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
-            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as usize as *mut _),
+            hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as usize as *mut _),
             lpszClassName: class,
             ..Default::default()
         };
@@ -391,10 +415,20 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
             show_xml: Cell::new(false),
             cell_text: RefCell::new(Vec::with_capacity(512)),
             startup: RefCell::default(),
+            count: Cell::new(None),
+            oldest_first: Cell::new(false),
+            tree_frac: Cell::new(0.22),
+            list_frac: Cell::new(0.6),
+            split_x: Cell::new(0),
+            split_y: Cell::new(0),
+            split_gap: Cell::new(5 * scale / 96),
+            dragging: Cell::new(Drag::None),
         };
         APP.with(|a| {
             let _ = a.set(app);
         });
+        with_app(update_sort_arrow);
+        SetTimer(Some(hwnd), NEW_EVENTS_TIMER, NEW_EVENTS_INTERVAL_MS, None);
         layout(hwnd);
     }
 }
@@ -409,11 +443,26 @@ fn layout(hwnd: HWND) {
         let sb_h = sb.bottom - sb.top;
         let w = rc.right;
         let h = (rc.bottom - sb_h).max(0);
-        let tree_w = (w / 4).clamp(160.min(w), 420);
-        let list_h = h * 3 / 5;
+        let gap = a.split_gap.get();
+        let min = 60 * gap / 5;
+        let tree_w = ((w as f64 * a.tree_frac.get()) as i32)
+            .clamp(min.min(w), (w - gap - min).max(min.min(w)));
+        let right_x = tree_w + gap;
+        let right_w = (w - right_x).max(0);
+        let list_h = ((h as f64 * a.list_frac.get()) as i32)
+            .clamp(min.min(h), (h - gap - min).max(min.min(h)));
+        a.split_x.set(tree_w);
+        a.split_y.set(list_h);
         let _ = MoveWindow(a.tree, 0, 0, tree_w, h, true);
-        let _ = MoveWindow(a.list, tree_w, 0, w - tree_w, list_h, true);
-        let _ = MoveWindow(a.detail, tree_w, list_h, w - tree_w, h - list_h, true);
+        let _ = MoveWindow(a.list, right_x, 0, right_w, list_h, true);
+        let _ = MoveWindow(
+            a.detail,
+            right_x,
+            list_h + gap,
+            right_w,
+            (h - list_h - gap).max(0),
+            true,
+        );
     });
 }
 
@@ -464,6 +513,106 @@ fn redraw_items(a: &App, first: u64, last: u64) {
     }
 }
 
+/// Whether list rows are shown oldest first. Only for logs with a known count (streamed logs stay newest first).
+fn reversed(a: &App) -> Option<u64> {
+    a.count.get().filter(|_| a.oldest_first.get())
+}
+
+/// Maps a list row to a log position (0 = newest) and back; the mapping is its own inverse.
+fn flip(a: &App, index: u64) -> u64 {
+    match reversed(a) {
+        Some(count) => count.saturating_sub(1).saturating_sub(index),
+        None => index,
+    }
+}
+
+/// Maps a range of log positions to the range of list rows that show them.
+fn flip_range(a: &App, first: u64, last: u64) -> (u64, u64) {
+    let (x, y) = (flip(a, first), flip(a, last));
+    (x.min(y), x.max(y))
+}
+
+fn update_sort_arrow(a: &App) {
+    unsafe {
+        let header = HWND(SendMessageW(a.list, LVM_GETHEADER, None, None).0 as *mut _);
+        let mut item = HDITEMW {
+            mask: HDI_FORMAT,
+            ..Default::default()
+        };
+        if SendMessageW(
+            header,
+            HDM_GETITEMW,
+            Some(WPARAM(1)),
+            Some(LPARAM(&mut item as *mut _ as isize)),
+        )
+        .0 == 0
+        {
+            return;
+        }
+        let arrow = if a.oldest_first.get() {
+            HDF_SORTUP
+        } else {
+            HDF_SORTDOWN
+        };
+        item.fmt =
+            HEADER_CONTROL_FORMAT_FLAGS((item.fmt.0 & !(HDF_SORTUP.0 | HDF_SORTDOWN.0)) | arrow.0);
+        SendMessageW(
+            header,
+            HDM_SETITEMW,
+            Some(WPARAM(1)),
+            Some(LPARAM(&item as *const _ as isize)),
+        );
+    }
+}
+
+fn on_column_click(a: &App, column: i32) {
+    if column != 1 {
+        set_status(
+            a,
+            2,
+            "Sorting by this column is not supported yet. Click Date and Time to reverse the order.",
+        );
+        return;
+    }
+    if a.count.get().is_none() {
+        set_status(
+            a,
+            2,
+            "This log is still loading, so it can only be shown newest first.",
+        );
+        return;
+    }
+    a.oldest_first.set(!a.oldest_first.get());
+    update_sort_arrow(a);
+    // Keep the same event selected, at its new row.
+    let selected = a.selected.get();
+    unsafe {
+        let _ = InvalidateRect(Some(a.list), None, true);
+        if let Some(pos) = selected {
+            let row = flip(a, pos) as usize;
+            SendMessageW(
+                a.list,
+                LVM_ENSUREVISIBLE,
+                Some(WPARAM(row)),
+                Some(LPARAM(0)),
+            );
+            let item = LVITEMW {
+                stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+                state: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+                ..Default::default()
+            };
+            SendMessageW(
+                a.list,
+                LVM_SETITEMSTATE,
+                Some(WPARAM(row)),
+                Some(LPARAM(&item as *const _ as isize)),
+            );
+        } else {
+            SendMessageW(a.list, LVM_ENSUREVISIBLE, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+    }
+}
+
 fn count_label(count: u64, complete: bool) -> String {
     let n = count.to_string();
     // Thousands separators, like the built-in viewer.
@@ -485,6 +634,7 @@ fn open_log(a: &App, log: LogId) {
     let generation = a.engine.open(log.clone());
     a.generation.set(generation);
     a.selected.set(None);
+    a.count.set(None);
     *a.current.borrow_mut() = Some(log.clone());
     set_item_count(a, 0, false);
     set_detail(a, "");
@@ -500,7 +650,8 @@ fn reopen(a: &App) {
 }
 
 /// Text for one list cell. Missing data shows a placeholder and is fetched in the background.
-fn cell_text(a: &App, index: u64, column: i32) -> String {
+fn cell_text(a: &App, row: u64, column: i32) -> String {
+    let index = flip(a, row);
     if column == 4 {
         return match a.engine.formatted(index) {
             Some(f) => f.task_category.clone(),
@@ -524,7 +675,7 @@ fn cell_text(a: &App, index: u64, column: i32) -> String {
         })
 }
 
-fn general_text(a: &App, row: &RowData, message: &str, task: &str) -> String {
+fn general_text(a: &App, row: &RowData, message: &str, task: &str, user: &str) -> String {
     let log = a
         .current
         .borrow()
@@ -548,7 +699,11 @@ fn general_text(a: &App, row: &RowData, message: &str, task: &str) -> String {
         row.event_id,
         row.level.label(),
         row.keywords,
-        row.user_sid.as_deref().unwrap_or("N/A"),
+        if !user.is_empty() {
+            user
+        } else {
+            row.user_sid.as_deref().unwrap_or("N/A")
+        },
         row.computer,
         row.record_id,
     )
@@ -567,8 +722,14 @@ fn show_selected(a: &App) {
     }
     let row = a.engine.with_row(index, |r| r.clone());
     match (row, a.engine.formatted(index)) {
-        (Some(row), Some(f)) => set_detail(a, &general_text(a, &row, &f.message, &f.task_category)),
-        (Some(row), None) => set_detail(a, &general_text(a, &row, "Loading the description…", "…")),
+        (Some(row), Some(f)) => set_detail(
+            a,
+            &general_text(a, &row, &f.message, &f.task_category, &f.user),
+        ),
+        (Some(row), None) => set_detail(
+            a,
+            &general_text(a, &row, "Loading the description…", "…", ""),
+        ),
         (None, _) => set_detail(a, "Loading…"),
     }
 }
@@ -600,6 +761,7 @@ fn handle_notices(a: &App) {
                 set_status(a, 2, &log);
                 match count {
                     Some(c) => {
+                        a.count.set(Some(c));
                         set_item_count(a, c, false);
                         set_status(a, 0, &count_label(c, true));
                     }
@@ -620,7 +782,8 @@ fn handle_notices(a: &App) {
                 first,
                 len,
             } if generation == current && len > 0 => {
-                redraw_items(a, first, first + len as u64 - 1);
+                let (r0, r1) = flip_range(a, first, first + len as u64 - 1);
+                redraw_items(a, r0, r1);
                 if first == 0 {
                     let log = a
                         .current
@@ -674,7 +837,8 @@ fn handle_notices(a: &App) {
                 set_status(a, 0, &count_label(count, complete));
             }
             Notice::Formatted { generation, index } if generation == current => {
-                redraw_items(a, index, index);
+                let row = flip(a, index);
+                redraw_items(a, row, row);
                 if a.selected.get() == Some(index) && !a.show_xml.get() {
                     show_selected(a);
                 }
@@ -687,6 +851,18 @@ fn handle_notices(a: &App) {
                 match xml {
                     Ok(x) => set_detail(a, &x),
                     Err(e) => set_detail(a, &e.message),
+                }
+            }
+            Notice::NewEvents { generation, count } if generation == current => {
+                let known = a.count.get().unwrap_or(count);
+                let new = count.saturating_sub(known);
+                if new > 0 {
+                    let what = if new == 1 {
+                        "1 new event".to_string()
+                    } else {
+                        format!("{new} new events")
+                    };
+                    set_status(a, 2, &format!("{what}. Press F5 to show them."));
                 }
             }
             _ => {} // a reply for a log the user has left
@@ -799,8 +975,9 @@ fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
                 }
                 LVN_ODCACHEHINT => {
                     let hint = &*(lparam.0 as *const NMLVCACHEHINT);
-                    a.engine
-                        .hint(hint.iFrom.max(0) as u64, hint.iTo.max(0) as u64);
+                    let (from, to) =
+                        flip_range(a, hint.iFrom.max(0) as u64, hint.iTo.max(0) as u64);
+                    a.engine.hint(from, to);
                     return Some(LRESULT(0));
                 }
                 LVN_ITEMCHANGED => {
@@ -808,9 +985,14 @@ fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
                     let now = nm.uNewState & LVIS_SELECTED.0 != 0;
                     let before = nm.uOldState & LVIS_SELECTED.0 != 0;
                     if now && !before && nm.iItem >= 0 {
-                        a.selected.set(Some(nm.iItem as u64));
+                        a.selected.set(Some(flip(a, nm.iItem as u64)));
                         show_selected(a);
                     }
+                    return Some(LRESULT(0));
+                }
+                LVN_COLUMNCLICK => {
+                    let nm = &*(lparam.0 as *const NMLISTVIEW);
+                    on_column_click(a, nm.iSubItem);
                     return Some(LRESULT(0));
                 }
                 _ => {}
@@ -958,6 +1140,82 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             with_app(handle_notices);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == NEW_EVENTS_TIMER => {
+            with_app(|a| a.engine.check_for_new_events());
+            LRESULT(0)
+        }
+        WM_SETCURSOR
+            if HWND(wparam.0 as *mut _) == hwnd && (lparam.0 & 0xFFFF) as u32 == HTCLIENT =>
+        {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+                let _ = ScreenToClient(hwnd, &mut pt);
+            }
+            match with_app(|a| splitter_at(a, pt.x, pt.y)).unwrap_or(Drag::None) {
+                Drag::None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+                d => {
+                    set_split_cursor(d);
+                    LRESULT(1)
+                }
+            }
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = mouse_xy(lparam);
+            with_app(|a| {
+                let d = splitter_at(a, x, y);
+                if d != Drag::None {
+                    a.dragging.set(d);
+                    set_split_cursor(d);
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = mouse_xy(lparam);
+            let moved = with_app(|a| {
+                let mut rc = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut rc);
+                }
+                match a.dragging.get() {
+                    Drag::Tree if rc.right > 0 => {
+                        a.tree_frac.set(x as f64 / rc.right as f64);
+                        true
+                    }
+                    Drag::List => {
+                        let mut sb = RECT::default();
+                        unsafe {
+                            let _ = GetWindowRect(a.status, &mut sb);
+                        }
+                        let h = rc.bottom - (sb.bottom - sb.top);
+                        if h > 0 {
+                            a.list_frac.set(y as f64 / h as f64);
+                        }
+                        h > 0
+                    }
+                    _ => false,
+                }
+            })
+            .unwrap_or(false);
+            if moved {
+                layout(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|a| a.dragging.set(Drag::None));
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == SMOKE_TIMER => {
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -969,6 +1227,40 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Client coordinates from a mouse message (signed, so they work with multiple monitors and capture).
+fn mouse_xy(lparam: LPARAM) -> (i32, i32) {
+    (
+        (lparam.0 & 0xFFFF) as u16 as i16 as i32,
+        ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32,
+    )
+}
+
+/// Which splitter gap, if any, is at this client point.
+fn splitter_at(a: &App, x: i32, y: i32) -> Drag {
+    let gap = a.split_gap.get();
+    let (sx, sy) = (a.split_x.get(), a.split_y.get());
+    if (sx..sx + gap).contains(&x) {
+        Drag::Tree
+    } else if x >= sx + gap && (sy..sy + gap).contains(&y) {
+        Drag::List
+    } else {
+        Drag::None
+    }
+}
+
+fn set_split_cursor(d: Drag) {
+    let id = if d == Drag::Tree {
+        IDC_SIZEWE
+    } else {
+        IDC_SIZENS
+    };
+    unsafe {
+        if let Ok(c) = LoadCursorW(None, id) {
+            SetCursor(Some(c));
+        }
     }
 }
 

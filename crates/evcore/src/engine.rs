@@ -56,6 +56,11 @@ pub enum Notice {
         index: u64,
         xml: Result<String, Error>,
     },
+    /// The log on disk now has `count` events (more than when it was opened). Shown as a hint; rows don't shift.
+    NewEvents {
+        generation: u64,
+        count: u64,
+    },
     Tree(Result<LogNode, Error>),
 }
 
@@ -72,6 +77,7 @@ enum Priority {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum JobKind {
     Open(LogId),
+    CheckCount,
     Page(u64),
     Format(u64),
     Details(u64),
@@ -300,6 +306,17 @@ impl Engine {
         self.inner.wake.notify_one();
     }
 
+    /// Checks in the background whether the open log has grown; reports `Notice::NewEvents` if so.
+    pub fn check_for_new_events(&self) {
+        let mut s = self.inner.lock();
+        if s.log.is_none() || !s.complete {
+            return;
+        }
+        s.push(Priority::Prefetch, JobKind::CheckCount);
+        drop(s);
+        self.inner.wake.notify_one();
+    }
+
     /// Replaces the backends (e.g. when the user turns the Classic backend on or off).
     /// Takes effect the next time a log is opened.
     pub fn set_backends(&self, backends: Vec<Arc<dyn Backend>>) {
@@ -360,6 +377,7 @@ fn recover_from_panic(inner: &Inner, generation: u64, kind: JobKind) {
         return;
     }
     match kind {
+        JobKind::CheckCount => {}
         JobKind::Open(_) => {
             drop(s);
             (inner.notify)(Notice::OpenFailed { generation, error });
@@ -378,8 +396,8 @@ fn recover_from_panic(inner: &Inner, generation: u64, kind: JobKind) {
             s.formatted.insert(
                 index,
                 Arc::new(Formatted {
-                    task_category: String::new(),
                     message: error.message,
+                    ..Default::default()
                 }),
             );
             s.formatted_lru.push_back(index);
@@ -432,6 +450,19 @@ fn run(inner: &Inner, job: Job, log: Option<Arc<dyn OpenLog>>) {
                     });
                 }
                 Err(error) => (inner.notify)(Notice::OpenFailed { generation, error }),
+            }
+        }
+        JobKind::CheckCount => {
+            let Some(log) = log else { return };
+            let Some(now) = log.refresh_count() else {
+                return;
+            };
+            let known = inner.lock().count;
+            if now > known {
+                (inner.notify)(Notice::NewEvents {
+                    generation,
+                    count: now,
+                });
             }
         }
         JobKind::Page(page) => {
@@ -510,8 +541,8 @@ fn run(inner: &Inner, job: Job, log: Option<Arc<dyn OpenLog>>) {
             };
             let formatted = match row {
                 Some(row) => log.format(&row).unwrap_or_else(|e| Formatted {
-                    task_category: String::new(),
                     message: e.message,
+                    ..Default::default()
                 }),
                 None => {
                     inner.lock().format_inflight.remove(&index);

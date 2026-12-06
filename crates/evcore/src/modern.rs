@@ -87,6 +87,8 @@ impl Backend for ModernBackend {
             .map_err(|e| err(e, &context))?;
         let count = log_count(&path, open_flag);
         Ok(Box::new(ModernLog {
+            path,
+            open_flag,
             id: log.clone(),
             count,
             query: Mutex::new(Cursor {
@@ -169,6 +171,8 @@ impl Cursor {
 }
 
 struct ModernLog {
+    path: Wide,
+    open_flag: u32,
     id: LogId,
     count: Option<u64>,
     /// Used for paging.
@@ -231,12 +235,21 @@ impl OpenLog for ModernLog {
             Ok(Formatted {
                 task_category,
                 message,
+                user: row
+                    .user_sid
+                    .as_deref()
+                    .map(crate::account::account_name)
+                    .unwrap_or_default(),
             })
         })
     }
 
     fn details_xml(&self, row: &RowData) -> Result<String> {
         self.with_event(row, render_xml)
+    }
+
+    fn refresh_count(&self) -> Option<u64> {
+        log_count(&self.path, self.open_flag).or(self.count)
     }
 }
 
