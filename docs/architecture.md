@@ -154,3 +154,16 @@ Matches the built-in viewer's three-pane layout so it works as a drop-in:
 
 Export, custom views, filtering UI beyond what's needed for sorting, remote computers, attaching tasks to events,
 dark mode.
+
+## Unsafe code
+
+All `unsafe` is Windows API FFI in `evcore` (`modern`, `classic`, `account`, `wide`) and `evapp` (`app`, `timefmt`);
+the engine, model and fake backend are safe Rust. The workspace lints (`Cargo.toml`) require a `// SAFETY:` comment on
+every `unsafe` block and impl (`clippy::undocumented_unsafe_blocks`, enforced by CI's `-D warnings`), a `# Safety`
+section on `unsafe fn`s, and an explicit `unsafe {}` inside them (`unsafe_op_in_unsafe_fn`). A function that
+dereferences a pointer it was given (`sid_to_string`, `var_string`, `on_notify`, ...) is an `unsafe fn` and its caller
+states why the pointer is valid.
+
+Formal verification with google/anneal was considered (December 2026) and doesn't fit yet: its alpha runs only on
+x86-64 Linux, refuses calls to external APIs and `unsafe fn`s, and refuses `slice::from_raw_parts`, while every unsafe
+site here is Windows-only FFI.

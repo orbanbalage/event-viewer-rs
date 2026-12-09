@@ -14,3 +14,11 @@ windows = "0.101"
 [profile.release]
 lto = true
 codegen-units = 1
+
+# Unsafe-code audit: every `unsafe` block/impl must carry a `// SAFETY:` comment explaining why it is sound.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+missing_safety_doc = "warn"

@@ -9,6 +9,8 @@ use windows::core::PCWSTR;
 
 /// Formats a FILETIME (UTC) as local "short date long time", e.g. `05/12/2026 13:28:14`.
 pub fn local_date_time(filetime: u64) -> String {
+    // SAFETY: all pointers are to locals that outlive the calls, and output buffers are passed as slices with
+    // their lengths. `dn`/`tn` count the NUL (0 means failure), so `max(1) - 1` stays within the 64-char buffers.
     unsafe {
         let ft = FILETIME {
             dwLowDateTime: filetime as u32,

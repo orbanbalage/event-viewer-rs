@@ -27,3 +27,6 @@ windows = { workspace = true, features = [
     "Win32_Globalization",
     "Win32_System_Time",
 ] }
+
+[lints]
+workspace = true
