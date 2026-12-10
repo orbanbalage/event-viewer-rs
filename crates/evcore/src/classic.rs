@@ -332,8 +332,9 @@ fn parse(b: &[u8]) -> Option<Record> {
     let sid_off = get(44)? as usize;
     let sid = sid_bytes(b, sid_off, sid_len).and_then(|s| {
         // SAFETY: `sid_bytes` checked that `s` holds a whole SID (header plus every sub-authority it declares),
-        // so ConvertSidToStringSidW reads only inside `s`, which outlives the call.
-        unsafe { crate::modern::sid_to_string(PSID(s.as_ptr() as *mut _)) }
+        // so ConvertSidToStringSidW reads only inside `s`, which outlives the call. PSID is a `*mut` in the
+        // bindings, but the call only reads through it.
+        unsafe { crate::modern::sid_to_string(PSID(s.as_ptr().cast_mut().cast())) }
     });
     Some(Record {
         number: get(8)?,
@@ -563,7 +564,7 @@ impl ModuleCache {
         let wide: Vec<Wide> = (0..99)
             .map(|i| Wide::new(inserts.get(i).map(String::as_str).unwrap_or("")))
             .collect();
-        let args: Vec<*const i8> = wide.iter().map(|w| w.pcwstr().0 as *const i8).collect();
+        let args: Vec<*const i8> = wide.iter().map(|w| w.pcwstr().0.cast::<i8>()).collect();
         for file in files.split(';').map(str::trim).filter(|f| !f.is_empty()) {
             let Some(module) = self.module(file) else {
                 continue;
@@ -585,10 +586,10 @@ impl ModuleCache {
                     };
                 let n = FormatMessageW(
                     flags,
-                    Some(module.0 as *const _),
+                    Some(module.0.cast_const()),
                     id,
                     0,
-                    PWSTR(&mut out as *mut PWSTR as *mut u16),
+                    PWSTR(std::ptr::from_mut::<PWSTR>(&mut out).cast::<u16>()),
                     0,
                     Some(args.as_ptr()),
                 );
@@ -670,5 +671,45 @@ mod tests {
             (id == 2313).then(|| "Interactive\r\n".into())
         });
         assert_eq!(out, "Logon type Interactive and %%9 and 100%");
+    }
+
+    /// S-1-5-18 (LocalSystem): revision 1, one sub-authority, authority 5, sub-authority 18.
+    const LOCAL_SYSTEM: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+
+    #[test]
+    fn sid_bytes_accepts_a_whole_sid() {
+        let mut rec = vec![0xAA; 4];
+        rec.extend_from_slice(&LOCAL_SYSTEM);
+        assert_eq!(sid_bytes(&rec, 4, 12), Some(&LOCAL_SYSTEM[..]));
+    }
+
+    #[test]
+    fn sid_bytes_rejects_untrusted_lengths() {
+        let rec = LOCAL_SYSTEM.to_vec();
+        assert_eq!(sid_bytes(&rec, 0, 0), None, "empty");
+        assert_eq!(sid_bytes(&rec, 0, 13), None, "runs past the record");
+        assert_eq!(
+            sid_bytes(&rec, 4, 12),
+            None,
+            "offset pushes it past the record"
+        );
+        assert_eq!(
+            sid_bytes(&rec, usize::MAX, 2),
+            None,
+            "offset + length overflows"
+        );
+        // The header declares 3 sub-authorities (20 bytes) but the record says the SID is 12 bytes long.
+        let mut lying = LOCAL_SYSTEM;
+        lying[1] = 3;
+        assert_eq!(sid_bytes(&lying, 0, 12), None, "sub-authorities don't fit");
+        assert_eq!(sid_bytes(&rec, 0, 1), None, "too short for a header");
+    }
+
+    #[test]
+    fn sid_of_a_real_record_converts() {
+        // SAFETY: LOCAL_SYSTEM is a complete, valid SID and outlives the call.
+        let s =
+            unsafe { crate::modern::sid_to_string(PSID(LOCAL_SYSTEM.as_ptr().cast_mut().cast())) };
+        assert_eq!(s.as_deref(), Some("S-1-5-18"));
     }
 }

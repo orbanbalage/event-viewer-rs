@@ -477,7 +477,7 @@ impl RenderBuffer {
     fn system_row(&mut self, ctx: &Handle, event: &Handle, position: u64) -> Result<RowData> {
         // SAFETY: `ctx` and `event` are live handles, and the byte length passed matches `self.buf`. A Vec<u64> is
         // 8-byte aligned, as EVT_VARIANT requires. EvtRender writes `count` variants at the start of the buffer,
-        // so the slice is in bounds. Pointers inside the variants point into `self.buf`, which is not changed
+        // and `count` is checked against the buffer size before the slice is made, so it is in bounds. Pointers inside the variants point into `self.buf`, which is not changed
         // while `values` is alive.
         unsafe {
             let mut used = 0u32;
@@ -509,8 +509,14 @@ impl RenderBuffer {
                 );
             }
             r.map_err(|e| err(e, "Rendering the event"))?;
+            // Don't trust `count` blindly: it sizes the slice below, so it must fit in the buffer we own.
+            if count as usize * std::mem::size_of::<EVT_VARIANT>() > self.buf.len() * 8 {
+                return Err(Error::new(
+                    "Rendering the event returned more values than fit its buffer.",
+                ));
+            }
             let values =
-                std::slice::from_raw_parts(self.buf.as_ptr() as *const EVT_VARIANT, count as usize);
+                std::slice::from_raw_parts(self.buf.as_ptr().cast::<EVT_VARIANT>(), count as usize);
             let get = |id: EVT_SYSTEM_PROPERTY_ID| values.get(id.0 as usize);
             let level = get(EvtSystemLevel).map(var_u64).unwrap_or(0) as u8;
             let keywords = get(EvtSystemKeywords).map(var_u64).unwrap_or(0);

@@ -297,7 +297,7 @@ unsafe fn ui_font() -> Option<HFONT> {
         SystemParametersInfoW(
             SPI_GETNONCLIENTMETRICS,
             ncm.cbSize,
-            Some(&mut ncm as *mut _ as *mut _),
+            Some(std::ptr::from_mut(&mut ncm).cast()),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
         .ok()?;
@@ -378,7 +378,7 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
                 list,
                 LVM_INSERTCOLUMNW,
                 Some(WPARAM(i)),
-                Some(LPARAM(&col as *const _ as isize)),
+                Some(LPARAM(std::ptr::from_ref(&col) as isize)),
             );
         }
         let parts = [200 * scale / 96, 360 * scale / 96, -1];
@@ -558,7 +558,7 @@ fn update_sort_arrow(a: &App) {
             header,
             HDM_GETITEMW,
             Some(WPARAM(1)),
-            Some(LPARAM(&mut item as *mut _ as isize)),
+            Some(LPARAM(std::ptr::from_mut(&mut item) as isize)),
         )
         .0 == 0
         {
@@ -575,7 +575,7 @@ fn update_sort_arrow(a: &App) {
             header,
             HDM_SETITEMW,
             Some(WPARAM(1)),
-            Some(LPARAM(&item as *const _ as isize)),
+            Some(LPARAM(std::ptr::from_ref(&item) as isize)),
         );
     }
 }
@@ -621,7 +621,7 @@ fn on_column_click(a: &App, column: i32) {
                 a.list,
                 LVM_SETITEMSTATE,
                 Some(WPARAM(row)),
-                Some(LPARAM(&item as *const _ as isize)),
+                Some(LPARAM(std::ptr::from_ref(&item) as isize)),
             );
         } else {
             SendMessageW(a.list, LVM_ENSUREVISIBLE, Some(WPARAM(0)), Some(LPARAM(0)));
@@ -830,7 +830,7 @@ fn handle_notices(a: &App) {
                             a.list,
                             LVM_SETITEMSTATE,
                             Some(WPARAM(0)),
-                            Some(LPARAM(&item as *const _ as isize)),
+                            Some(LPARAM(std::ptr::from_ref(&item) as isize)),
                         );
                     }
                 }
@@ -950,7 +950,7 @@ fn insert_node(
             a.tree,
             TVM_INSERTITEMW,
             None,
-            Some(LPARAM(&insert as *const _ as isize)),
+            Some(LPARAM(std::ptr::from_ref(&insert) as isize)),
         )
     };
     let item = HTREEITEM(item.0);

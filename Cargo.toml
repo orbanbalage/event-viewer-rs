@@ -22,3 +22,11 @@ unsafe_op_in_unsafe_fn = "deny"
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
 missing_safety_doc = "warn"
+unnecessary_safety_comment = "warn"
+unnecessary_safety_doc = "warn"
+# Raw-pointer hygiene: make every pointer cast explicit about what it changes (type or constness).
+ptr_as_ptr = "warn"
+ptr_cast_constness = "warn"
+as_ptr_cast_mut = "warn"
+ref_as_ptr = "warn"
+cast_ptr_alignment = "warn"
