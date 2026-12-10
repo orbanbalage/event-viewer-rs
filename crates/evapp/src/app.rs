@@ -158,6 +158,9 @@ pub fn run() {
     let startup_log = arg_value("--log").unwrap_or_else(|| "Application".into());
     let smoke = std::env::args().any(|a| a == "--smoke-test");
     SMOKE_TEST.store(smoke, std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: Win32 setup and message loop on the UI thread. Every struct passed by pointer is a local that
+    // outlives its call, class and title strings are static `w!` literals, and the window procedure catches panics
+    // before they can unwind into Windows.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let icc = INITCOMMONCONTROLSEX {
@@ -240,6 +243,7 @@ pub fn run() {
 }
 
 unsafe fn build_menu() -> HMENU {
+    // SAFETY: the menus are created here and only handed back to user32; every string is a static `w!` literal.
     unsafe {
         let bar = CreateMenu().expect("menu");
         let file = CreatePopupMenu().expect("menu");
@@ -283,6 +287,8 @@ unsafe fn build_menu() -> HMENU {
 }
 
 unsafe fn ui_font() -> Option<HFONT> {
+    // SAFETY: `ncm` is a NONCLIENTMETRICSW with `cbSize` set, and its size is passed, as SPI_GETNONCLIENTMETRICS
+    // requires.
     unsafe {
         let mut ncm = NONCLIENTMETRICSW {
             cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
@@ -291,7 +297,7 @@ unsafe fn ui_font() -> Option<HFONT> {
         SystemParametersInfoW(
             SPI_GETNONCLIENTMETRICS,
             ncm.cbSize,
-            Some(&mut ncm as *mut _ as *mut _),
+            Some(std::ptr::from_mut(&mut ncm).cast()),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
         .ok()?;
@@ -300,6 +306,9 @@ unsafe fn ui_font() -> Option<HFONT> {
 }
 
 unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
+    // SAFETY: `hwnd` and `instance` are live (created by `run`). Every pointer sent in an LPARAM (column text,
+    // LVCOLUMNW, status parts) points to a local that outlives the synchronous SendMessageW. The engine callback
+    // only calls PostMessageW, which may be called from any thread and fails harmlessly on a destroyed window.
     unsafe {
         let child = |class: PCWSTR, style: u32, ex: u32, id: usize| {
             CreateWindowExW(
@@ -369,7 +378,7 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
                 list,
                 LVM_INSERTCOLUMNW,
                 Some(WPARAM(i)),
-                Some(LPARAM(&col as *const _ as isize)),
+                Some(LPARAM(std::ptr::from_ref(&col) as isize)),
             );
         }
         let parts = [200 * scale / 96, 360 * scale / 96, -1];
@@ -434,6 +443,7 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
 }
 
 fn layout(hwnd: HWND) {
+    // SAFETY: the HWNDs belong to the live App, and `rc`/`sb` are locals that outlive the calls.
     with_app(|a| unsafe {
         SendMessageW(a.status, WM_SIZE, None, None);
         let mut rc = RECT::default();
@@ -468,6 +478,7 @@ fn layout(hwnd: HWND) {
 
 fn set_status(a: &App, part: usize, text: &str) {
     let t = wide(text);
+    // SAFETY: `t` is NUL-terminated and outlives the synchronous SendMessageW; the status bar copies the text.
     unsafe {
         SendMessageW(
             a.status,
@@ -480,6 +491,7 @@ fn set_status(a: &App, part: usize, text: &str) {
 
 fn set_detail(a: &App, text: &str) {
     let t = wide(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
+    // SAFETY: `t` is NUL-terminated and outlives the call; the edit control copies the text.
     unsafe {
         let _ = SetWindowTextW(a.detail, PCWSTR(t.as_ptr()));
     }
@@ -492,6 +504,7 @@ fn set_item_count(a: &App, count: u64, keep_scroll: bool) {
         0
     };
     let count = count.min(i32::MAX as u64) as usize;
+    // SAFETY: integer arguments only, sent to the App's own list view.
     unsafe {
         SendMessageW(
             a.list,
@@ -503,6 +516,7 @@ fn set_item_count(a: &App, count: u64, keep_scroll: bool) {
 }
 
 fn redraw_items(a: &App, first: u64, last: u64) {
+    // SAFETY: integer arguments only, sent to the App's own list view.
     unsafe {
         SendMessageW(
             a.list,
@@ -533,6 +547,7 @@ fn flip_range(a: &App, first: u64, last: u64) -> (u64, u64) {
 }
 
 fn update_sort_arrow(a: &App) {
+    // SAFETY: `item` outlives both synchronous SendMessageW calls, which only read or write it during the call.
     unsafe {
         let header = HWND(SendMessageW(a.list, LVM_GETHEADER, None, None).0 as *mut _);
         let mut item = HDITEMW {
@@ -543,7 +558,7 @@ fn update_sort_arrow(a: &App) {
             header,
             HDM_GETITEMW,
             Some(WPARAM(1)),
-            Some(LPARAM(&mut item as *mut _ as isize)),
+            Some(LPARAM(std::ptr::from_mut(&mut item) as isize)),
         )
         .0 == 0
         {
@@ -560,7 +575,7 @@ fn update_sort_arrow(a: &App) {
             header,
             HDM_SETITEMW,
             Some(WPARAM(1)),
-            Some(LPARAM(&item as *const _ as isize)),
+            Some(LPARAM(std::ptr::from_ref(&item) as isize)),
         );
     }
 }
@@ -586,6 +601,7 @@ fn on_column_click(a: &App, column: i32) {
     update_sort_arrow(a);
     // Keep the same event selected, at its new row.
     let selected = a.selected.get();
+    // SAFETY: the list view is live, and `item` outlives the synchronous SendMessageW.
     unsafe {
         let _ = InvalidateRect(Some(a.list), None, true);
         if let Some(pos) = selected {
@@ -605,7 +621,7 @@ fn on_column_click(a: &App, column: i32) {
                 a.list,
                 LVM_SETITEMSTATE,
                 Some(WPARAM(row)),
-                Some(LPARAM(&item as *const _ as isize)),
+                Some(LPARAM(std::ptr::from_ref(&item) as isize)),
             );
         } else {
             SendMessageW(a.list, LVM_ENSUREVISIBLE, Some(WPARAM(0)), Some(LPARAM(0)));
@@ -798,6 +814,7 @@ fn handle_notices(a: &App) {
                     && !ROWS_SHOWN.swap(true, std::sync::atomic::Ordering::SeqCst)
                 {
                     // Close 2 s after rows appear (the 15 s timer is only a timeout).
+                    // SAFETY: `a.hwnd` is the live main window; no pointers are involved.
                     unsafe {
                         SetTimer(Some(a.hwnd), SMOKE_TIMER, 2_000, None);
                     }
@@ -807,12 +824,13 @@ fn handle_notices(a: &App) {
                         state: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
                         ..Default::default()
                     };
+                    // SAFETY: the list view is live, and `item` outlives the synchronous SendMessageW.
                     unsafe {
                         SendMessageW(
                             a.list,
                             LVM_SETITEMSTATE,
                             Some(WPARAM(0)),
-                            Some(LPARAM(&item as *const _ as isize)),
+                            Some(LPARAM(std::ptr::from_ref(&item) as isize)),
                         );
                     }
                 }
@@ -872,6 +890,7 @@ fn handle_notices(a: &App) {
 
 fn populate_tree(a: &App, root: &LogNode) {
     a.logs.borrow_mut().clear();
+    // SAFETY: integer and handle arguments only, sent to the App's own tree view.
     unsafe {
         SendMessageW(a.tree, TVM_DELETEITEM, None, Some(LPARAM(TVI_ROOT.0)));
     }
@@ -879,6 +898,7 @@ fn populate_tree(a: &App, root: &LogNode) {
     insert_node(a, root, TVI_ROOT, 0, &mut first_log);
     // Select the log opened at launch. It is already open, so selecting it doesn't reopen it.
     if let Some(item) = first_log {
+        // SAFETY: integer and handle arguments only, sent to the App's own tree view.
         unsafe {
             SendMessageW(
                 a.tree,
@@ -923,12 +943,14 @@ fn insert_node(
             },
         },
     };
+    // SAFETY: `insert` and the `text` it points to outlive the synchronous SendMessageW; the tree view copies the
+    // text.
     let item = unsafe {
         SendMessageW(
             a.tree,
             TVM_INSERTITEMW,
             None,
-            Some(LPARAM(&insert as *const _ as isize)),
+            Some(LPARAM(std::ptr::from_ref(&insert) as isize)),
         )
     };
     let item = HTREEITEM(item.0);
@@ -945,6 +967,7 @@ fn insert_node(
     }
     // Expand the root and "Windows Logs".
     if depth == 0 || node.label == "Windows Logs" {
+        // SAFETY: integer and handle arguments only, sent to the App's own tree view.
         unsafe {
             SendMessageW(
                 a.tree,
@@ -956,8 +979,16 @@ fn insert_node(
     }
 }
 
-fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
+/// # Safety
+/// `lparam` must be the LPARAM of a WM_NOTIFY message sent to the main window, so it points to a live NMHDR
+/// (and to the larger struct its `code` implies).
+unsafe fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
+    // SAFETY: the caller guarantees `lparam` is the NMHDR pointer of a WM_NOTIFY message.
     let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
+    // SAFETY: each cast follows a check of `hwndFrom` (our list or tree) and `code`, so `lparam` points to the
+    // struct that notification carries (NMLVDISPINFOW, NMLVCACHEHINT, NMLISTVIEW or NMTREEVIEWW). For
+    // LVN_GETDISPINFOW at most `cchTextMax` UTF-16 units, NUL included, are copied into `pszText`, which the list
+    // view sized to `cchTextMax`.
     with_app(|a| unsafe {
         if hdr.hwndFrom == a.list {
             match hdr.code {
@@ -1016,6 +1047,7 @@ fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
 }
 
 fn toggle_menu(a: &App, id: u16, on: bool) {
+    // SAFETY: `a.menu` is the App's live menu; integer arguments only.
     unsafe {
         CheckMenuItem(
             a.menu,
@@ -1027,6 +1059,7 @@ fn toggle_menu(a: &App, id: u16, on: bool) {
 
 fn on_command(id: u16) {
     with_app(|a| match id {
+        // SAFETY: `a.hwnd` is the live main window.
         IDM_EXIT => unsafe {
             let _ = DestroyWindow(a.hwnd);
         },
@@ -1043,6 +1076,7 @@ fn on_command(id: u16) {
             reopen(a);
         }
         IDM_CLASSIC_VIEWER => open_classic_viewer(),
+        // SAFETY: `exe` is NUL-terminated and outlives ShellExecuteW; the other strings are static or null.
         IDM_ELEVATE => unsafe {
             if let Ok(exe) = std::env::current_exe() {
                 let exe = wide(&exe.to_string_lossy());
@@ -1059,6 +1093,7 @@ fn on_command(id: u16) {
                 }
             }
         },
+        // SAFETY: `text` is NUL-terminated and outlives the modal MessageBoxW.
         IDM_ABOUT => unsafe {
             let text = wide(&format!(
                 "event-viewer-rs {}\n\nA fast, non-blocking replacement for the Windows Event Viewer.",
@@ -1103,6 +1138,7 @@ fn open_classic_viewer() {
         };
         if let Some(m) = message {
             let text = wide(&m);
+            // SAFETY: `text` is NUL-terminated and outlives the modal MessageBoxW.
             unsafe {
                 MessageBoxW(
                     None,
@@ -1118,19 +1154,26 @@ fn open_classic_viewer() {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // A panic must not unwind into Windows (that aborts the process with 0xC0000409). Catch it here; the panic
     // hook has already logged and reported it.
+    // SAFETY: Windows only calls `wndproc` with the arguments of a real message for `hwnd`, which is what
+    // `handle_message` requires.
     match std::panic::catch_unwind(|| unsafe { handle_message(hwnd, msg, wparam, lparam) }) {
         Ok(r) => r,
+        // SAFETY: the message is passed on unchanged to the default window procedure.
         Err(_) => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
+/// # Safety
+/// The arguments must be those of a real message for `hwnd`, as Windows passes them to the window procedure.
 unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_SIZE => {
             layout(hwnd);
             LRESULT(0)
         }
-        WM_NOTIFY => on_notify(lparam)
+        // SAFETY: this is a WM_NOTIFY message, so `lparam` is its NMHDR, as `on_notify` requires.
+        WM_NOTIFY => unsafe { on_notify(lparam) }
+            // SAFETY: the message is passed on unchanged to the default window procedure.
             .unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }),
         WM_COMMAND => {
             on_command((wparam.0 & 0xFFFF) as u16);
@@ -1148,11 +1191,13 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             if HWND(wparam.0 as *mut _) == hwnd && (lparam.0 & 0xFFFF) as u32 == HTCLIENT =>
         {
             let mut pt = POINT::default();
+            // SAFETY: `pt` is a local that outlives the calls, and `hwnd` is the window this message is for.
             unsafe {
                 let _ = GetCursorPos(&mut pt);
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
             match with_app(|a| splitter_at(a, pt.x, pt.y)).unwrap_or(Drag::None) {
+                // SAFETY: the message is passed on unchanged to the default window procedure.
                 Drag::None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
                 d => {
                     set_split_cursor(d);
@@ -1167,6 +1212,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 if d != Drag::None {
                     a.dragging.set(d);
                     set_split_cursor(d);
+                    // SAFETY: `hwnd` is the live window receiving this message.
                     unsafe {
                         SetCapture(hwnd);
                     }
@@ -1178,6 +1224,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             let (x, y) = mouse_xy(lparam);
             let moved = with_app(|a| {
                 let mut rc = RECT::default();
+                // SAFETY: `rc` is a local that outlives the call, and `hwnd` is live.
                 unsafe {
                     let _ = GetClientRect(hwnd, &mut rc);
                 }
@@ -1188,6 +1235,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     }
                     Drag::List => {
                         let mut sb = RECT::default();
+                        // SAFETY: `sb` is a local that outlives the call, and the status bar is live.
                         unsafe {
                             let _ = GetWindowRect(a.status, &mut sb);
                         }
@@ -1207,6 +1255,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            // SAFETY: no arguments; this releases our own mouse capture.
             unsafe {
                 let _ = ReleaseCapture();
             }
@@ -1217,15 +1266,18 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == SMOKE_TIMER => {
+            // SAFETY: `hwnd` is the live window receiving this message.
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
             LRESULT(0)
         }
         WM_DESTROY => {
+            // SAFETY: no arguments; this ends the message loop.
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
+        // SAFETY: the message is passed on unchanged to the default window procedure.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -1257,6 +1309,7 @@ fn set_split_cursor(d: Drag) {
     } else {
         IDC_SIZENS
     };
+    // SAFETY: system cursors are loaded with no module, and SetCursor does not take ownership of the handle.
     unsafe {
         if let Ok(c) = LoadCursorW(None, id) {
             SetCursor(Some(c));
@@ -1297,6 +1350,7 @@ fn install_panic_hook() {
                 "Something went wrong: {info}\n\nDetails were saved to:\n{}\n\nPlease send that file.",
                 path.display()
             ));
+            // SAFETY: `text` is NUL-terminated and outlives the modal MessageBoxW.
             unsafe {
                 MessageBoxW(
                     None,

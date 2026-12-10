@@ -154,3 +154,37 @@ Matches the built-in viewer's three-pane layout so it works as a drop-in:
 
 Export, custom views, filtering UI beyond what's needed for sorting, remote computers, attaching tasks to events,
 dark mode.
+
+## Unsafe code
+
+All `unsafe` is Windows API FFI in `evcore` (`modern`, `classic`, `account`, `wide`) and `evapp` (`app`, `timefmt`);
+the engine, model and fake backend are safe Rust. The workspace lints (`Cargo.toml`) require a `// SAFETY:` comment on
+every `unsafe` block and impl (`clippy::undocumented_unsafe_blocks`, enforced by CI's `-D warnings`), a `# Safety`
+section on `unsafe fn`s, and an explicit `unsafe {}` inside them (`unsafe_op_in_unsafe_fn`). A function that
+dereferences a pointer it was given (`sid_to_string`, `var_string`, `on_notify`, ...) is an `unsafe fn` and its caller
+states why the pointer is valid.
+
+Formal verification with google/anneal was considered (December 2026) and doesn't fit yet: its alpha runs only on
+x86-64 Linux, refuses calls to external APIs and `unsafe fn`s, and refuses `slice::from_raw_parts`, while every unsafe
+site here is Windows-only FFI.
+
+### Checks for known unsafe-code bug patterns
+
+Microsoft's Forge lab write-up on memory-safety bugs it found in Rust's standard library (November 2026) groups them
+into three kinds of misplaced trust. How each applies here:
+
+- **Trusting code not to panic.** Unsafe code must not leave a broken invariant while it calls something that can
+  panic. None of our unsafe blocks do: each one either completes its Win32 call or returns, and the only cleanup is
+  `LocalFree`/`EvtClose`, which a panic would skip (a leak, not UB). The only callback Windows calls into is
+  `wndproc`, which catches panics so they never unwind into user32.
+- **Trusting what other code returns.** Lengths and counts from Windows, or from log files, are validated before they
+  size a raw read: `EvtRender`'s value count is checked against the render buffer before `from_raw_parts`, and a
+  classic record's SID is checked to hold every sub-authority it declares (`sid_bytes`, with tests) before
+  `ConvertSidToStringSidW` reads it. Other returned lengths only index Rust slices, which are bounds-checked.
+- **Trusting process-wide state.** No code changes the environment (`env::set_var` is `unsafe` in edition 2024, so the
+  `undocumented_unsafe_blocks` lint would flag it). `process::exit` is called only on the UI thread after the message
+  loop ends; on Windows it is `ExitProcess`, which doesn't have the Unix `exit`/thread-local issue the write-up found.
+
+The pointer-cast lints (`ptr_as_ptr`, `ptr_cast_constness`, `as_ptr_cast_mut`, `ref_as_ptr`, `cast_ptr_alignment`)
+make every raw-pointer cast say what it changes, so a cast that silently changes type, constness or alignment stands
+out in review.

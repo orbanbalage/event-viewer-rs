@@ -18,3 +18,6 @@ windows = { workspace = true, features = [
     "Win32_System_Memory",
     "Win32_System_Environment",
 ] }
+
+[lints]
+workspace = true

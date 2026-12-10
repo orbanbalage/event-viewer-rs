@@ -45,6 +45,8 @@ fn classic_logs() -> &'static Vec<String> {
 
 fn subkeys(root: HKEY, path: &str) -> Vec<String> {
     let mut out = Vec::new();
+    // SAFETY: `p` outlives the calls, and `key` is only used after a successful open and is closed once.
+    // RegEnumKeyExW is given `buf`'s length in chars and writes at most that many, so `buf[..len]` is in bounds.
     unsafe {
         let mut key = HKEY::default();
         let p = Wide::new(path);
@@ -78,6 +80,8 @@ fn subkeys(root: HKEY, path: &str) -> Vec<String> {
 }
 
 fn reg_string(path: &str, value: &str) -> Option<String> {
+    // SAFETY: `p` and `v` are NUL-terminated and outlive both calls. The second call is given `buf`'s real byte
+    // size (one spare char for a NUL), and RegGetValueW NUL-terminates string data.
     unsafe {
         let p = Wide::new(path);
         let v = Wide::new(value);
@@ -114,6 +118,8 @@ fn reg_string(path: &str, value: &str) -> Option<String> {
 }
 
 fn expand_env(s: &str) -> String {
+    // SAFETY: `src` is NUL-terminated and outlives the calls; the output buffer is passed as a slice of the size
+    // the first call asked for.
     unsafe {
         let src = Wide::new(s);
         let n = ExpandEnvironmentStringsW(src.pcwstr(), None);
@@ -159,6 +165,8 @@ impl Backend for ClassicBackend {
     fn open(&self, log: &LogId) -> Result<Box<dyn OpenLog>> {
         let name = log.name().to_string();
         let context = format!("Opening {name}");
+        // SAFETY: `w` outlives OpenEventLogW. The handle is owned by `handle` straight away, so it is closed even
+        // if a later call fails. `count` and `oldest` are valid out-pointers.
         unsafe {
             let w = Wide::new(&name);
             let h = OpenEventLogW(PCWSTR::null(), w.pcwstr())
@@ -186,10 +194,13 @@ impl Backend for ClassicBackend {
 }
 
 struct LogHandle(HANDLE);
+// SAFETY: an event log HANDLE is not tied to the thread that opened it. LogHandle is not Sync, and ClassicLog
+// keeps it in a Mutex, so only one thread uses it at a time.
 unsafe impl Send for LogHandle {}
 
 impl Drop for LogHandle {
     fn drop(&mut self) {
+        // SAFETY: we own the handle and Drop runs once, so it is closed exactly once.
         unsafe {
             let _ = CloseEventLog(self.0);
         }
@@ -236,6 +247,9 @@ impl ClassicLog {
         while out.len() < want {
             let mut read = 0u32;
             let mut needed = 0u32;
+            // SAFETY: the handle is held under its Mutex. `buf` is writable for `buf.len()` bytes, which is the
+            // size passed, and `read`/`needed` are valid out-pointers. The records are then parsed with
+            // bounds-checked safe code.
             let r = unsafe {
                 ReadEventLogW(
                     h.0,
@@ -316,11 +330,12 @@ fn parse(b: &[u8]) -> Option<Record> {
     }
     let sid_len = get(40)? as usize;
     let sid_off = get(44)? as usize;
-    let sid = if sid_len > 0 && sid_off + sid_len <= b.len() {
-        crate::modern::sid_to_string(PSID(b[sid_off..].as_ptr() as *mut _))
-    } else {
-        None
-    };
+    let sid = sid_bytes(b, sid_off, sid_len).and_then(|s| {
+        // SAFETY: `sid_bytes` checked that `s` holds a whole SID (header plus every sub-authority it declares),
+        // so ConvertSidToStringSidW reads only inside `s`, which outlives the call. PSID is a `*mut` in the
+        // bindings, but the call only reads through it.
+        unsafe { crate::modern::sid_to_string(PSID(s.as_ptr().cast_mut().cast())) }
+    });
     Some(Record {
         number: get(8)?,
         time_generated: get(12)?,
@@ -332,6 +347,18 @@ fn parse(b: &[u8]) -> Option<Record> {
         sid,
         strings,
     })
+}
+
+/// The SID at `off..off + len` in a record, if it is in bounds and long enough for the sub-authorities its header
+/// declares. Records come from the log file, so the length fields are not trusted.
+fn sid_bytes(b: &[u8], off: usize, len: usize) -> Option<&[u8]> {
+    if len == 0 {
+        return None;
+    }
+    let s = b.get(off..off.checked_add(len)?)?;
+    // Revision (1 byte), sub-authority count (1), identifier authority (6), then 4 bytes per sub-authority.
+    let needed = 8 + 4 * *s.get(1)? as usize;
+    (s.len() >= needed).then_some(s)
 }
 
 fn to_row(r: &Record) -> RowData {
@@ -461,6 +488,7 @@ impl OpenLog for ClassicLog {
     fn refresh_count(&self) -> Option<u64> {
         let h = self.handle.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 0u32;
+        // SAFETY: the handle is held under its Mutex, and `count` is a valid out-pointer.
         unsafe { GetNumberOfEventLogRecords(h.0, &mut count).ok()? };
         Some(count as u64)
     }
@@ -502,6 +530,8 @@ impl Drop for ModuleCache {
             .values()
             .flatten()
         {
+            // SAFETY: each stored value is an HMODULE that LoadLibraryExW returned in `module`. The cache is being
+            // dropped, so each one is freed exactly once.
             unsafe {
                 let _ = FreeLibrary(HMODULE(*m as *mut _));
             }
@@ -513,6 +543,8 @@ impl ModuleCache {
     fn module(&self, path: &str) -> Option<HMODULE> {
         let key = path.to_lowercase();
         let mut map = self.modules.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `w` is NUL-terminated and outlives the call. Loading as a data file / image resource runs no
+        // code from the DLL.
         let entry = map.entry(key).or_insert_with(|| unsafe {
             let w = Wide::new(path);
             LoadLibraryExW(
@@ -532,11 +564,16 @@ impl ModuleCache {
         let wide: Vec<Wide> = (0..99)
             .map(|i| Wide::new(inserts.get(i).map(String::as_str).unwrap_or("")))
             .collect();
-        let args: Vec<*const i8> = wide.iter().map(|w| w.pcwstr().0 as *const i8).collect();
+        let args: Vec<*const i8> = wide.iter().map(|w| w.pcwstr().0.cast::<i8>()).collect();
         for file in files.split(';').map(str::trim).filter(|f| !f.is_empty()) {
             let Some(module) = self.module(file) else {
                 continue;
             };
+            // SAFETY: `module` is a live data-file module owned by this cache. With
+            // FORMAT_MESSAGE_ALLOCATE_BUFFER, lpBuffer must be a pointer to the PWSTR that receives the
+            // allocation, which is what we pass. `args` holds 99 pointers to NUL-terminated strings in `wide`,
+            // which outlive the call, so every insert %1..%99 is backed. The returned buffer is read once, then
+            // freed once with LocalFree.
             unsafe {
                 let mut out = PWSTR::null();
                 let flags = FORMAT_MESSAGE_FROM_HMODULE
@@ -549,10 +586,10 @@ impl ModuleCache {
                     };
                 let n = FormatMessageW(
                     flags,
-                    Some(module.0 as *const _),
+                    Some(module.0.cast_const()),
                     id,
                     0,
-                    PWSTR(&mut out as *mut PWSTR as *mut u16),
+                    PWSTR(std::ptr::from_mut::<PWSTR>(&mut out).cast::<u16>()),
                     0,
                     Some(args.as_ptr()),
                 );
@@ -634,5 +671,45 @@ mod tests {
             (id == 2313).then(|| "Interactive\r\n".into())
         });
         assert_eq!(out, "Logon type Interactive and %%9 and 100%");
+    }
+
+    /// S-1-5-18 (LocalSystem): revision 1, one sub-authority, authority 5, sub-authority 18.
+    const LOCAL_SYSTEM: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+
+    #[test]
+    fn sid_bytes_accepts_a_whole_sid() {
+        let mut rec = vec![0xAA; 4];
+        rec.extend_from_slice(&LOCAL_SYSTEM);
+        assert_eq!(sid_bytes(&rec, 4, 12), Some(&LOCAL_SYSTEM[..]));
+    }
+
+    #[test]
+    fn sid_bytes_rejects_untrusted_lengths() {
+        let rec = LOCAL_SYSTEM.to_vec();
+        assert_eq!(sid_bytes(&rec, 0, 0), None, "empty");
+        assert_eq!(sid_bytes(&rec, 0, 13), None, "runs past the record");
+        assert_eq!(
+            sid_bytes(&rec, 4, 12),
+            None,
+            "offset pushes it past the record"
+        );
+        assert_eq!(
+            sid_bytes(&rec, usize::MAX, 2),
+            None,
+            "offset + length overflows"
+        );
+        // The header declares 3 sub-authorities (20 bytes) but the record says the SID is 12 bytes long.
+        let mut lying = LOCAL_SYSTEM;
+        lying[1] = 3;
+        assert_eq!(sid_bytes(&lying, 0, 12), None, "sub-authorities don't fit");
+        assert_eq!(sid_bytes(&rec, 0, 1), None, "too short for a header");
+    }
+
+    #[test]
+    fn sid_of_a_real_record_converts() {
+        // SAFETY: LOCAL_SYSTEM is a complete, valid SID and outlives the call.
+        let s =
+            unsafe { crate::modern::sid_to_string(PSID(LOCAL_SYSTEM.as_ptr().cast_mut().cast())) };
+        assert_eq!(s.as_deref(), Some("S-1-5-18"));
     }
 }

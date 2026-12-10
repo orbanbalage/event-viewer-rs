@@ -27,6 +27,8 @@ pub fn account_name(sid: &str) -> String {
 }
 
 fn lookup(sid: &str) -> Option<String> {
+    // SAFETY: `w` outlives the call. `psid` is allocated by ConvertStringSidToSidW and freed once with LocalFree
+    // after its last use. `name` and `domain` are passed with their lengths in chars.
     unsafe {
         let w = Wide::new(sid);
         let mut psid = PSID::default();

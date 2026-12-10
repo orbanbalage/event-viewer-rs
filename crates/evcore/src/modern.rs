@@ -20,13 +20,18 @@ const ERROR_EVT_MAX_INSERTS_REACHED: u32 = 15031;
 /// Owns an `EVT_HANDLE` and closes it on drop.
 struct Handle(EVT_HANDLE);
 
-// Event Log API handles may be used from any thread; we serialise use of each query handle with a Mutex.
+// SAFETY: an EVT_HANDLE is not tied to the thread that created it, and `Handle` owns its handle exclusively
+// (closed once, in Drop), so moving it to another thread is sound.
 unsafe impl Send for Handle {}
+// SAFETY: `&Handle` only hands the handle value to wevtapi. Query cursors are serialised by a Mutex. The render
+// context and the publisher metadata handles are used from several worker threads at once, which relies on
+// wevtapi's internal locking (Microsoft does not document Evt* handles as thread-safe).
 unsafe impl Sync for Handle {}
 
 impl Drop for Handle {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
+            // SAFETY: `self.0` is a valid handle that we own, and Drop runs once, so it is closed exactly once.
             unsafe {
                 let _ = EvtClose(self.0);
             }
@@ -79,10 +84,13 @@ impl Backend for ModernBackend {
         let context = format!("Opening {log}");
         let flags = query_flag | EvtQueryReverseDirection.0 | EvtQueryTolerateQueryErrors.0;
         let star = Wide::new("*");
+        // SAFETY: `path` and `star` are NUL-terminated wide strings that outlive the call.
         let query = unsafe { EvtQuery(None, path.pcwstr(), star.pcwstr(), flags) }
             .map_err(|e| err(e, &context))?;
+        // SAFETY: same as above: `path` and `star` outlive the call.
         let lookup = unsafe { EvtQuery(None, path.pcwstr(), star.pcwstr(), flags) }
             .map_err(|e| err(e, &context))?;
+        // SAFETY: no value paths are passed, so there are no pointers to keep valid.
         let render = unsafe { EvtCreateRenderContext(None, EvtRenderContextSystem.0) }
             .map_err(|e| err(e, &context))?;
         let count = log_count(&path, open_flag);
@@ -111,6 +119,9 @@ impl Backend for ModernBackend {
 
 /// Record count from `EvtGetLogInfo`. `None` for Analytic and Debug channels, which don't report one.
 fn log_count(path: &Wide, open_flag: u32) -> Option<u64> {
+    // SAFETY: `path` outlives EvtOpenLog and the log handle is owned by `log`. `value` is an aligned EVT_VARIANT
+    // whose exact size is passed. Every EVT_VARIANT union field is plain data, so reading `UInt64Val` is defined
+    // whatever the API wrote.
     unsafe {
         let log = Handle(EvtOpenLog(None, path.pcwstr(), open_flag).ok()?);
         let mut value = EVT_VARIANT::default();
@@ -138,6 +149,7 @@ impl Cursor {
     /// Analytic and Debug channels, which can't seek.
     fn seek(&mut self, pos: u64) -> std::result::Result<(), windows::core::Error> {
         if self.next != pos {
+            // SAFETY: the handle is a live query handle owned by this cursor, which callers hold under a Mutex.
             unsafe {
                 EvtSeek(
                     self.handle.0,
@@ -156,6 +168,8 @@ impl Cursor {
     fn next(&mut self, len: u32) -> std::result::Result<Vec<Handle>, windows::core::Error> {
         let mut raw = vec![0isize; len as usize];
         let mut returned = 0u32;
+        // SAFETY: `raw` is a writable slice of `len` handle slots (the windows crate passes its length), and
+        // `returned` is a valid out-pointer.
         let r = unsafe { EvtNext(self.handle.0, &mut raw, u32::MAX, 0, &mut returned) };
         match r {
             Ok(()) => {}
@@ -300,6 +314,8 @@ fn unescape(s: &str) -> String {
 }
 
 fn render_xml(event: &Handle) -> Result<String> {
+    // SAFETY: `event` is a live event handle. The first call passes no buffer, to learn the size. The second
+    // passes `buf` with its exact byte length, which covers `used` bytes plus a NUL slot.
     unsafe {
         let mut used = 0u32;
         let mut count = 0u32;
@@ -333,6 +349,8 @@ fn render_xml(event: &Handle) -> Result<String> {
 }
 
 fn format_message(metadata: Option<&Handle>, event: &Handle, flags: u32) -> Result<String> {
+    // SAFETY: `metadata` and `event` are live handles. The buffer is passed as a slice with its length, and has a
+    // spare slot so the text stays NUL-terminated.
     unsafe {
         let meta = metadata.map(|m| m.0);
         let mut used = 0u32;
@@ -387,6 +405,7 @@ const MAX_PUBLISHERS: usize = 256;
 impl PublisherCache {
     fn open_metadata(provider: &str) -> Option<Handle> {
         let name = Wide::new(provider);
+        // SAFETY: `name` is NUL-terminated and outlives the call; the log file path is null.
         unsafe { EvtOpenPublisherMetadata(None, name.pcwstr(), PCWSTR::null(), 0, 0) }
             .ok()
             .map(Handle)
@@ -456,6 +475,10 @@ struct RenderBuffer {
 
 impl RenderBuffer {
     fn system_row(&mut self, ctx: &Handle, event: &Handle, position: u64) -> Result<RowData> {
+        // SAFETY: `ctx` and `event` are live handles, and the byte length passed matches `self.buf`. A Vec<u64> is
+        // 8-byte aligned, as EVT_VARIANT requires. EvtRender writes `count` variants at the start of the buffer,
+        // and `count` is checked against the buffer size before the slice is made, so it is in bounds. Pointers inside the variants point into `self.buf`, which is not changed
+        // while `values` is alive.
         unsafe {
             let mut used = 0u32;
             let mut count = 0u32;
@@ -486,8 +509,14 @@ impl RenderBuffer {
                 );
             }
             r.map_err(|e| err(e, "Rendering the event"))?;
+            // Don't trust `count` blindly: it sizes the slice below, so it must fit in the buffer we own.
+            if count as usize * std::mem::size_of::<EVT_VARIANT>() > self.buf.len() * 8 {
+                return Err(Error::new(
+                    "Rendering the event returned more values than fit its buffer.",
+                ));
+            }
             let values =
-                std::slice::from_raw_parts(self.buf.as_ptr() as *const EVT_VARIANT, count as usize);
+                std::slice::from_raw_parts(self.buf.as_ptr().cast::<EVT_VARIANT>(), count as usize);
             let get = |id: EVT_SYSTEM_PROPERTY_ID| values.get(id.0 as usize);
             let level = get(EvtSystemLevel).map(var_u64).unwrap_or(0) as u8;
             let keywords = get(EvtSystemKeywords).map(var_u64).unwrap_or(0);
@@ -497,13 +526,15 @@ impl RenderBuffer {
                 level: Level::from_raw(level, keywords),
                 event_id: get(EvtSystemEventID).map(var_u64).unwrap_or(0) as u32,
                 provider: get(EvtSystemProviderName)
-                    .map(var_string)
+                    .map(|v| var_string(v))
                     .unwrap_or_default(),
                 task: get(EvtSystemTask).map(var_u64).unwrap_or(0) as u16,
                 opcode: get(EvtSystemOpcode).map(var_u64).unwrap_or(0) as u8,
                 keywords,
-                computer: get(EvtSystemComputer).map(var_string).unwrap_or_default(),
-                user_sid: get(EvtSystemUserID).and_then(var_sid),
+                computer: get(EvtSystemComputer)
+                    .map(|v| var_string(v))
+                    .unwrap_or_default(),
+                user_sid: get(EvtSystemUserID).and_then(|v| var_sid(v)),
                 locator: position,
             })
         }
@@ -518,6 +549,8 @@ fn var_type(v: &EVT_VARIANT) -> i32 {
 
 fn var_u64(v: &EVT_VARIANT) -> u64 {
     let t = var_type(v);
+    // SAFETY: every EVT_VARIANT union field read here is plain integer data, so any read is defined; the type tag
+    // picks the meaningful one.
     unsafe {
         if t == EvtVarTypeByte.0 {
             v.Anonymous.ByteVal as u64
@@ -534,7 +567,12 @@ fn var_u64(v: &EVT_VARIANT) -> u64 {
     }
 }
 
-fn var_string(v: &EVT_VARIANT) -> String {
+/// # Safety
+/// If `v` holds a string, its pointer must be to a live NUL-terminated UTF-16 string (true for variants that
+/// `EvtRender` wrote into a buffer that is still alive).
+unsafe fn var_string(v: &EVT_VARIANT) -> String {
+    // SAFETY: the tag says `StringVal` is the active field, and the caller guarantees it points to a live
+    // NUL-terminated string.
     unsafe {
         if var_type(v) == EvtVarTypeString.0 {
             from_ptr(v.Anonymous.StringVal.0)
@@ -544,7 +582,11 @@ fn var_string(v: &EVT_VARIANT) -> String {
     }
 }
 
-fn var_sid(v: &EVT_VARIANT) -> Option<String> {
+/// # Safety
+/// If `v` holds a SID, its pointer must be to a live, valid SID (true for variants that `EvtRender` wrote into a
+/// buffer that is still alive).
+unsafe fn var_sid(v: &EVT_VARIANT) -> Option<String> {
+    // SAFETY: the tag says `SidVal` is the active field, and the caller guarantees it points to a live SID.
     unsafe {
         if var_type(v) != EvtVarTypeSid.0 {
             return None;
@@ -553,7 +595,12 @@ fn var_sid(v: &EVT_VARIANT) -> Option<String> {
     }
 }
 
-pub(crate) fn sid_to_string(sid: PSID) -> Option<String> {
+/// # Safety
+/// `sid` must be null or point to a valid SID that stays readable for the whole call, including all of its
+/// sub-authorities.
+pub(crate) unsafe fn sid_to_string(sid: PSID) -> Option<String> {
+    // SAFETY: the caller guarantees `sid` is null or a valid SID. `out` is allocated by ConvertSidToStringSidW,
+    // NUL-terminated, read once, then freed once with LocalFree.
     unsafe {
         if sid.0.is_null() {
             return None;
@@ -574,6 +621,8 @@ fn enumerate_channels() -> Result<LogNode> {
     let mut services = LogNode::folder("Applications and Services Logs");
     let mut found: HashMap<String, bool> = HashMap::new();
 
+    // SAFETY: the enumeration handle is owned by `channels`. `buf` is passed as a slice with its length, and
+    // EvtNextChannelPath NUL-terminates what it writes.
     unsafe {
         let channels = Handle(EvtOpenChannelEnum(None, 0).map_err(|e| err(e, "Listing logs"))?);
         let mut buf = vec![0u16; 512];
@@ -634,6 +683,9 @@ fn enumerate_channels() -> Result<LogNode> {
 
 /// (enabled, channel type) for a channel.
 fn channel_config(name: &str) -> Option<(bool, u32)> {
+    // SAFETY: `wide` outlives EvtOpenChannelConfig and the handle is owned by `cfg`. `value` is an aligned
+    // EVT_VARIANT array whose byte size is passed. Only integer union fields (BooleanVal, UInt32Val) are read from
+    // the copy, never pointer fields, so nothing dangles once `value` goes out of scope.
     unsafe {
         let wide = Wide::new(name);
         let cfg = Handle(EvtOpenChannelConfig(None, wide.pcwstr(), 0).ok()?);

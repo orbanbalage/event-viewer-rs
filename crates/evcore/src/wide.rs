@@ -30,6 +30,8 @@ pub unsafe fn from_ptr(p: *const u16) -> String {
         return String::new();
     }
     let mut len = 0;
+    // SAFETY: the caller guarantees `p` points to a NUL-terminated UTF-16 string, so every element up to and
+    // including the NUL is readable, and the first `len` form a valid slice.
     unsafe {
         while *p.add(len) != 0 {
             len += 1;
