@@ -3,6 +3,7 @@
 use windows::core::PCWSTR;
 
 /// A NUL-terminated UTF-16 string that lives as long as this value.
+#[derive(Clone)]
 pub struct Wide(Vec<u16>);
 
 impl Wide {

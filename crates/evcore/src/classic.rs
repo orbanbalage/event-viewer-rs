@@ -158,7 +158,7 @@ impl Backend for ClassicBackend {
     fn supports(&self, log: &LogId) -> bool {
         match log {
             LogId::Channel(n) => classic_logs().iter().any(|l| l.eq_ignore_ascii_case(n)),
-            LogId::File(_) => false,
+            LogId::File(_) | LogId::Query { .. } => false,
         }
     }
 
@@ -383,11 +383,18 @@ fn to_row(r: &Record) -> RowData {
         keywords,
         computer: r.computer.clone(),
         user_sid: r.sid.clone(),
+        process_id: 0,
+        thread_id: 0,
+        channel: String::new(),
         locator: r.number as u64,
     }
 }
 
 impl OpenLog for ClassicLog {
+    fn locator_is_position(&self) -> bool {
+        false // record numbers
+    }
+
     fn count(&self) -> Option<u64> {
         Some(self.count)
     }
@@ -443,6 +450,12 @@ impl OpenLog for ClassicLog {
                 .as_deref()
                 .map(crate::account::account_name)
                 .unwrap_or_default(),
+            opcode: String::new(),
+            keywords: match row.level {
+                Level::AuditSuccess => "Audit Success".into(),
+                Level::AuditFailure => "Audit Failure".into(),
+                _ => "Classic".into(),
+            },
         })
     }
 

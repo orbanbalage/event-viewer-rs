@@ -64,9 +64,9 @@ mod bench {
         ];
 
         println!(
-            "| Log | Reader | Events | Open (ms) | First page (ms) | Jump p50 / p95 (ms) | Scroll (rows/s) | Format (ms/row) | Full read (s) | Full read (rows/s) |"
+            "| Log | Reader | Events | Open (ms) | First page (ms) | Jump p50 / p95 (ms) | Scroll (rows/s) | Format (ms/row) | Full read (s) | Full read (rows/s) | Index (s) | Index (MB) |"
         );
-        println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+        println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
         for log in &logs {
             let id = LogId::Channel(log.clone());
             for reader in &readers {
@@ -75,7 +75,10 @@ mod bench {
                 }
                 match measure(reader.as_ref(), &id) {
                     Ok(row) => println!("{row}"),
-                    Err(e) => println!("| {log} | {} | error: {e} | | | | | | | |", reader.name()),
+                    Err(e) => println!(
+                        "| {log} | {} | error: {e} | | | | | | | | | |",
+                        reader.name()
+                    ),
                 }
             }
         }
@@ -141,8 +144,24 @@ mod bench {
         let full = t.elapsed();
         let full_rate = pos as f64 / full.as_secs_f64().max(1e-9);
 
+        // Building the background index: a fresh reader, 1024 rows per batch, as the engine does.
+        let t = Instant::now();
+        let fresh = reader.open(id)?;
+        let mut ix = evcore::index::Index::default();
+        let mut pos = 0u64;
+        loop {
+            let page = fresh.read_page(pos, 1024)?;
+            ix.push(&page);
+            pos += page.len() as u64;
+            if page.len() < 1024 || pos >= FULL_READ_CAP {
+                break;
+            }
+        }
+        let index_time = t.elapsed();
+        let index_mb = (ix.len() * std::mem::size_of::<evcore::index::Entry>()) as f64 / 1e6;
+
         Ok(format!(
-            "| {} | {} | {} | {} | {} | {} / {} | {:.0} | {:.2} | {:.2} | {:.0} |",
+            "| {} | {} | {} | {} | {} | {} / {} | {:.0} | {:.2} | {:.2} | {:.0} | {:.2} | {:.1} |",
             id,
             reader.name(),
             count,
@@ -154,6 +173,8 @@ mod bench {
             format_per_row.as_secs_f64() * 1000.0,
             full.as_secs_f64(),
             full_rate,
+            index_time.as_secs_f64(),
+            index_mb,
         ))
     }
 }
