@@ -9,6 +9,12 @@
     3. dragging the gap between the tree and the list moves the list;
     4. dragging the gap between the list and the detail pane moves the detail pane;
     5. a new event in the open log shows "new event" in the status bar within 15 s.
+    6. clicking Event ID sorts by it (from the background index);
+    7. Filter Current Log by one event ID shows only that ID;
+    8. Find selects a matching event;
+    9. Event Properties shows the event;
+    10. Copy puts the event's details on the clipboard;
+    11. Clear Filter shows every event again.
   Reads the controls with plain Win32 messages (UI Automation sees them only as panes), moves the real mouse,
   and saves a screenshot after each step to -OutDir. Exits 1 if any check fails.
 #>
@@ -33,6 +39,16 @@ public static class W {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr dlg, int id);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")]
+    static extern IntPtr SendText(IntPtr h, uint msg, IntPtr w, string l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")]
+    static extern IntPtr GetTextMsg(IntPtr h, uint msg, IntPtr w, StringBuilder l);
+    // WM_SETTEXT / WM_GETTEXT are marshalled across processes by Windows.
+    public static void SetText(IntPtr h, string s) { SendText(h, 0x000C, IntPtr.Zero, s); }
+    public static string GetText(IntPtr h) { var b = new StringBuilder(65536); GetTextMsg(h, 0x000D, (IntPtr)b.Capacity, b); return b.ToString(); }
+    public static void Command(IntPtr h, int id) { PostMessage(h, 0x0111, (IntPtr)id, IntPtr.Zero); }
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
@@ -207,6 +223,91 @@ try {
     while ($t.Elapsed.TotalSeconds -lt 15 -and $s -notmatch 'new event') { Start-Sleep -Milliseconds 500; $s = Status }
     Check 'status bar reports the new event' ($s -match 'new event') "status: $s (after $([int]$t.Elapsed.TotalSeconds) s)"
     Shot '5-new-event'
+
+    # 6. Sort by Event ID. Needs the index, so allow time for it.
+    $hr = [W]::HeaderItemRect($header, 3)
+    $hw = Rect $header
+    Click ($hw.Left + ($hr.Left + $hr.Right) / 2) ($hw.Top + ($hr.Top + $hr.Bottom) / 2)
+    $ids = @(); $sorted = $false
+    $t = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($t.Elapsed.TotalSeconds -lt 90) {
+        $text = (0..19) | ForEach-Object { [W]::ItemText($script:list, $_, 3) }
+        $ok = ($text | Where-Object { $_ -notmatch '^\d+$' }).Count -eq 0
+        if ($ok -and (Status) -notmatch 'Waiting') {
+            $ids = $text | ForEach-Object { [int]$_ }
+            $sorted = $true
+            for ($i = 1; $i -lt $ids.Count; $i++) { if ($ids[$i] -lt $ids[$i - 1]) { $sorted = $false } }
+            if ($sorted) { break }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    Check 'clicking Event ID sorts by it' $sorted "first ids: $($ids -join ',') after $([int]$t.Elapsed.TotalSeconds) s; status: $(Status)"
+    Shot '6-sorted-by-id'
+
+    function WaitDialog($title) {
+        $w = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($w.Elapsed.TotalSeconds -lt 10) {
+            $d = [W]::FindWindowEx([IntPtr]::Zero, [IntPtr]::Zero, '#32770', $title)
+            if ($d -ne [IntPtr]::Zero) { Start-Sleep -Milliseconds 300; return $d }
+            Start-Sleep -Milliseconds 100
+        }
+        throw "dialog '$title' did not appear"
+    }
+    function Press($dlg, $id) { [W]::SendMessage([W]::GetDlgItem($dlg, $id), 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null }
+
+    # 7. Filter by the first event ID.
+    $id = if ($ids.Count) { $ids[0] } else { 0 }
+    [W]::Command($script:main, 1020)
+    $dlg = WaitDialog 'Filter Current Log'
+    [W]::SetText([W]::GetDlgItem($dlg, 121), "$id")
+    Shot '7a-filter-dialog'
+    Press $dlg 1
+    $rowsOk = $false; $t = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($t.Elapsed.TotalSeconds -lt 30) {
+        $count = [int][W]::SendMessage($script:list, 0x1004, [IntPtr]::Zero, [IntPtr]::Zero)   # LVM_GETITEMCOUNT
+        $shown = (0..([math]::Min($count, 20) - 1)) | ForEach-Object { [W]::ItemText($script:list, $_, 3) }
+        if ((Status) -match 'Filtered' -and $count -gt 0 -and ($shown | Where-Object { $_ -ne "$id" }).Count -eq 0) { $rowsOk = $true; break }
+        Start-Sleep -Milliseconds 300
+    }
+    Check 'filter by event ID shows only that ID' $rowsOk "id $id, rows $count, status: $(Status)"
+    Shot '7b-filtered'
+
+    # 8. Find.
+    [W]::Command($script:main, 1022)
+    $dlg = WaitDialog 'Find'
+    [W]::SetText([W]::GetDlgItem($dlg, 100), "$id")
+    Press $dlg 1
+    $s = ''; $t = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($t.Elapsed.TotalSeconds -lt 30 -and $s -notmatch 'Found|No events') { Start-Sleep -Milliseconds 300; $s = Status }
+    Check 'find selects a matching event' ($s -match 'Found') "status: $s"
+
+    # 9. Event Properties.
+    [W]::Command($script:main, 1025)
+    $dlg = WaitDialog 'Event Properties'
+    $text = ''; $t = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($t.Elapsed.TotalSeconds -lt 15 -and $text -notmatch 'Log Name:') { Start-Sleep -Milliseconds 300; $text = [W]::GetText([W]::GetDlgItem($dlg, 110)) }
+    Check 'event properties shows the event' ($text -match "Log Name:" -and $text -match "Event ID:\s+$id") ($text -split "`n" | Select-Object -First 3) -join ' / '
+    [W]::SendMessage([W]::GetDlgItem($dlg, 102), 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null   # XML View
+    Start-Sleep -Seconds 2
+    $xml = [W]::GetText([W]::GetDlgItem($dlg, 110))
+    Check 'event properties XML view' ($xml -match '<EventID') ($xml.Substring(0, [math]::Min(80, $xml.Length)))
+    Shot '9-properties'
+    Press $dlg 1
+
+    # 10. Copy.
+    Set-Clipboard -Value 'nothing yet'
+    Start-Sleep -Milliseconds 300
+    [W]::Command($script:main, 1026)
+    $clip = ''; $t = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($t.Elapsed.TotalSeconds -lt 15 -and $clip -notmatch 'Event Xml:') { Start-Sleep -Milliseconds 300; $clip = Get-Clipboard -Raw }
+    Check 'copy puts details on the clipboard' ($clip -match 'Event Xml:' -and $clip -match 'Log Name:') ($clip -split "`n" | Select-Object -First 2) -join ' / '
+
+    # 11. Clear the filter.
+    [W]::Command($script:main, 1021)
+    $s = ''; $t = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($t.Elapsed.TotalSeconds -lt 15) { $s = Status; if ($s -notmatch 'Filtered') { break }; Start-Sleep -Milliseconds 300 }
+    Check 'clear filter shows every event' ($s -notmatch 'Filtered') "status: $s"
+    Shot '11-unfiltered'
 }
 finally {
     Stop-Process -Id $p.Id -ErrorAction SilentlyContinue
