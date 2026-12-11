@@ -8,15 +8,27 @@ Goals:
 - The UI never freezes while logs load: all querying and formatting happens off the UI thread.
 - Inspired by the architecture of the old, very fast NT/2000/XP `eventvwr.exe`.
 
-Status: MVP working; benchmarking and polish in progress.
+Status: MVP done; feature parity work (filter, find, sort, custom views, save) in review.
 
 Using it:
 
 - Click a log in the tree. Rows appear as soon as the first page is read; scrolling reads more in the background.
-- Click the Date and Time header to switch between newest first and oldest first.
-- Drag the gaps between the panes to resize them.
+  An index of the whole log builds behind it (see the status bar), and sorting, filtering and finding use it.
+- Click any column header to sort by it; click again to reverse. View > Add/Remove Columns picks columns, and
+  headers can be dragged to reorder them.
+- Action > Filter Current Log filters by date, level, event IDs, source, task, keywords, user and computer, or by
+  XPath on the XML tab. Clear Filter undoes it.
+- Ctrl+F finds text in the visible columns and descriptions; F3 finds the next match; Esc stops a long search.
+- Enter or a double-click opens Event Properties (General / Friendly / XML, Copy, Previous/Next).
+  Ctrl+C copies the event as text in the built-in viewer's layout, Ctrl+Shift+C as XML.
+- File > Open Saved Log opens .evtx, .evt and .etl files; File > Save All/Filtered Events As writes .evtx, .xml,
+  .csv or .txt.
+- Custom Views: Administrative Events is built in; Action > Create Custom View saves views in the built-in viewer's
+  XML format, and File > Import Custom View reads ones saved by it.
+- Action > Clear Log and Log Properties (size, retention, enabled) need administrator rights for most logs.
+- View > Show Analytic and Debug Logs lists those logs too; they read oldest first, as in the built-in viewer.
 - When new events arrive, the status bar says so; press F5 to show them.
-- View > Show XML switches the detail pane to the event's XML.
+- Drag the gaps between the panes to resize them. The detail pane can show General, Friendly or XML.
 
 More: See [docs/plan.md](docs/plan.md) and [docs/architecture.md](docs/architecture.md).
 

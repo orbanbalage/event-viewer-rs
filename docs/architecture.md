@@ -75,6 +75,30 @@ The **Task Category** and **General** text need publisher metadata and are fille
 
 Rows are addressed by **position** in the result set (0 = newest by default, matching the built-in viewer).
 
+## Background index, views, filter, find and save
+
+Rows are first served from 256-row pages (the lazy design above), so first rows never wait. 150 ms after the first
+page, an index of the whole log starts on background threads: one 64-byte `Entry` per event (time, record ID,
+level, event ID, keywords, process/thread, and interned string IDs for source, computer, user, channel), about
+19 MB for 300k events, capped at 5 million. Logs with 50k+ events are read by three readers in parallel, each
+aligned on the record ID of the first row the pager showed, and the parts are merged in order.
+
+Everything that needs the whole log runs on the index, off the UI thread:
+
+- **Views.** The list shows a view: identity (log order), reversed, or an explicit `Vec<u32>` of positions.
+  Sorting by any column and filtering build a new view in the background, and the list switches when it's ready.
+  Columns that need publisher metadata (task category, opcode, keywords, user name) are resolved by formatting one
+  representative event per distinct value, not every event.
+- **Filter.** The Filter dialog compiles to a matcher on index entries, so it needs no second query. XPath / XML
+  filters run as an `EvtQuery` and map the matching record IDs back to rows. Filters set before the index is ready
+  wait for it.
+- **Find** walks the current view and formats only rows whose cheap columns don't already match; it can be cancelled.
+- **Save** uses `EvtExportLog` for .evtx (with the filter's query list) and writes .xml/.csv/.txt from the view.
+- **Streamed logs** (Analytic/Debug channels and .etl files can only be read forwards) and **custom views**
+  (queries over several logs) are served from the index as it grows, with rows re-found by record ID.
+
+Custom views use the built-in viewer's `<ViewerConfig>` XML, so views can be shared between the two viewers.
+
 ## Backends
 
 ### Modern (default): Windows Event Log API (`wevtapi.dll`)
@@ -150,10 +174,9 @@ Matches the built-in viewer's three-pane layout so it works as a drop-in:
   `.evtx` fixtures, then check paging, seeking and formatting.
 - A benchmark binary that opens a log through each backend and records time to first page and per-page latency.
 
-## Out of scope for the MVP
+## Out of scope
 
-Export, custom views, filtering UI beyond what's needed for sorting, remote computers, attaching tasks to events,
-dark mode.
+Remote computers, attaching tasks to events, the overview/summary page, subscriptions, dark mode.
 
 ## Unsafe code
 
