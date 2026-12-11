@@ -69,6 +69,7 @@ mod bench {
             "| Log | Reader | Events | Open (ms) | First page (ms) | Jump p50 / p95 (ms) | Scroll (rows/s) | Format (ms/row) | Full read (s) | Full read (rows/s) | Index (s) | Index (MB) |"
         );
         println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        let mut scaling = Vec::new();
         for log in &logs {
             let id = LogId::Channel(log.clone());
             for reader in &readers {
@@ -76,7 +77,10 @@ mod bench {
                     continue;
                 }
                 match measure(reader, &id) {
-                    Ok(row) => println!("{row}"),
+                    Ok(row) => {
+                        println!("{row}");
+                        scaling.push((log.clone(), reader.clone()));
+                    }
                     Err(e) => println!(
                         "| {log} | {} | error: {e} | | | | | | | | | |",
                         reader.name()
@@ -84,6 +88,63 @@ mod bench {
                 }
             }
         }
+
+        // How a full read scales with parallel readers (large logs only): shows whether the reader or the
+        // event log service is the bottleneck.
+        println!();
+        println!("| Log | Reader | 1 reader (s) | 2 readers (s) | 3 readers (s) | 4 readers (s) |");
+        println!("|---|---|---:|---:|---:|---:|");
+        for (log, reader) in scaling {
+            let id = LogId::Channel(log.clone());
+            let mut cells = Vec::new();
+            for n in 1..=4u64 {
+                cells.push(match parallel_read(reader.as_ref(), &id, n) {
+                    Ok(Some(d)) => format!("{:.2}", d.as_secs_f64()),
+                    Ok(None) => break,
+                    Err(e) => format!("error: {e}"),
+                });
+            }
+            if !cells.is_empty() {
+                println!("| {log} | {} | {} |", reader.name(), cells.join(" | "));
+            }
+        }
+    }
+
+    /// Reads the whole log with `n` readers, each over its own slice. `None` for small logs.
+    fn parallel_read(
+        reader: &dyn Backend,
+        id: &LogId,
+        n: u64,
+    ) -> Result<Option<Duration>, evcore::Error> {
+        let total = reader.open(id)?.count().unwrap_or(0).min(FULL_READ_CAP);
+        if total < 50_000 {
+            return Ok(None);
+        }
+        let span = total.div_ceil(n);
+        let t = Instant::now();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..n)
+                .map(|k| {
+                    scope.spawn(move || -> Result<(), evcore::Error> {
+                        let log = reader.open(id)?;
+                        let (mut pos, end) = (k * span, ((k + 1) * span).min(total));
+                        while pos < end {
+                            let page = log.read_page(pos, (end - pos).min(1024) as u32)?;
+                            if page.is_empty() {
+                                break;
+                            }
+                            pos += page.len() as u64;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            handles.into_iter().try_for_each(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(evcore::Error::new("panic")))
+            })
+        })?;
+        Ok(Some(t.elapsed()))
     }
 
     fn engine_index(
