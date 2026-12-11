@@ -80,7 +80,7 @@ Rows are addressed by **position** in the result set (0 = newest by default, mat
 Rows are first served from 256-row pages (the lazy design above), so first rows never wait. 150 ms after the first
 page, an index of the whole log starts on background threads: one 64-byte `Entry` per event (time, record ID,
 level, event ID, keywords, process/thread, and interned string IDs for source, computer, user, channel), about
-19 MB for 300k events, capped at 5 million. Logs with 50k+ events are read by three readers in parallel, each
+19 MB for 300k events, capped at 5 million. Logs with 50k+ events are read by two readers in parallel, each
 aligned on the record ID of the first row the pager showed, and the parts are merged in order.
 
 Everything that needs the whole log runs on the index, off the UI thread:

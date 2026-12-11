@@ -31,7 +31,7 @@ pub const WORKERS: usize = 4;
 /// Rows the indexer reads per batch.
 pub const INDEX_BATCH: u32 = 1024;
 /// Readers that build the index of a large log in parallel.
-pub const INDEX_THREADS: usize = 3;
+pub const INDEX_THREADS: usize = 2;
 /// Logs with at least this many events are indexed in parallel.
 pub const PARALLEL_INDEX_MIN: u64 = 50_000;
 /// Wait after the first page before indexing, so the first screen isn't slowed down.
