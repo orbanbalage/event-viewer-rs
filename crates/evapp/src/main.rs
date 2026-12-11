@@ -5,6 +5,12 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod dialog;
+#[cfg(windows)]
+mod dialogs;
+#[cfg(windows)]
+mod settings;
+#[cfg(windows)]
 mod timefmt;
 
 #[cfg(windows)]
