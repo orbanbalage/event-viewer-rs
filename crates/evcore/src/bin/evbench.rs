@@ -21,8 +21,10 @@ fn main() {
 #[cfg(windows)]
 mod bench {
     use evcore::classic::ClassicBackend;
+    use evcore::engine::{Engine, Notice};
     use evcore::modern::ModernBackend;
     use evcore::{Backend, LogId};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
     const PAGE: u32 = 256;
@@ -58,9 +60,9 @@ mod bench {
         if logs.is_empty() {
             logs = vec!["System".into(), "Application".into()];
         }
-        let readers: Vec<Box<dyn Backend>> = vec![
-            Box::new(ModernBackend::new()),
-            Box::new(ClassicBackend::new()),
+        let readers: Vec<Arc<dyn Backend>> = vec![
+            Arc::new(ModernBackend::new()),
+            Arc::new(ClassicBackend::new()),
         ];
 
         println!(
@@ -73,7 +75,7 @@ mod bench {
                 if !reader.supports(&id) {
                     continue;
                 }
-                match measure(reader.as_ref(), &id) {
+                match measure(reader, &id) {
                     Ok(row) => println!("{row}"),
                     Err(e) => println!(
                         "| {log} | {} | error: {e} | | | | | | | | | |",
@@ -84,7 +86,39 @@ mod bench {
         }
     }
 
-    fn measure(reader: &dyn Backend, id: &LogId) -> Result<String, evcore::Error> {
+    fn engine_index(
+        reader: Arc<dyn Backend>,
+        id: &LogId,
+    ) -> Result<(Duration, u64), evcore::Error> {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let engine = Engine::new(vec![reader], move |n| {
+            let _ = tx.lock().unwrap().send(n);
+        });
+        let t = Instant::now();
+        let generation = engine.open(id.clone());
+        loop {
+            match rx.recv_timeout(Duration::from_secs(600)) {
+                Ok(Notice::IndexReady {
+                    generation: g, len, ..
+                }) if g == generation => {
+                    return Ok((t.elapsed(), len));
+                }
+                Ok(Notice::IndexFailed {
+                    generation: g,
+                    error,
+                }) if g == generation => return Err(error),
+                Ok(Notice::OpenFailed {
+                    generation: g,
+                    error,
+                }) if g == generation => return Err(error),
+                Ok(_) => {}
+                Err(_) => return Err(evcore::Error::new("index timed out")),
+            }
+        }
+    }
+
+    fn measure(reader: &Arc<dyn Backend>, id: &LogId) -> Result<String, evcore::Error> {
         let t = Instant::now();
         let log = reader.open(id)?;
         let open = t.elapsed();
@@ -144,21 +178,11 @@ mod bench {
         let full = t.elapsed();
         let full_rate = pos as f64 / full.as_secs_f64().max(1e-9);
 
-        // Building the background index: a fresh reader, 1024 rows per batch, as the engine does.
-        let t = Instant::now();
-        let fresh = reader.open(id)?;
-        let mut ix = evcore::index::Index::default();
-        let mut pos = 0u64;
-        loop {
-            let page = fresh.read_page(pos, 1024)?;
-            ix.push(&page);
-            pos += page.len() as u64;
-            if page.len() < 1024 || pos >= FULL_READ_CAP {
-                break;
-            }
-        }
-        let index_time = t.elapsed();
-        let index_mb = (ix.len() * std::mem::size_of::<evcore::index::Entry>()) as f64 / 1e6;
+        // The background index as the engine builds it: from opening the log to IndexReady,
+        // including the short delay that keeps the first page fast and the parallel readers.
+        let (index_time, index_len) = engine_index(reader.clone(), id)?;
+        let index_mb =
+            (index_len as usize * std::mem::size_of::<evcore::index::Entry>()) as f64 / 1e6;
 
         Ok(format!(
             "| {} | {} | {} | {} | {} | {} / {} | {:.0} | {:.2} | {:.2} | {:.0} | {:.2} | {:.1} |",
