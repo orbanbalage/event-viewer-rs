@@ -140,6 +140,28 @@ impl Index {
         true
     }
 
+    /// Appends another index's entries (built by a parallel reader), re-numbering its strings.
+    pub fn append(&mut self, other: Index) {
+        let map: Vec<u32> = (0..other.strings.len() as u32)
+            .map(|i| self.strings.intern(other.strings.get(i)))
+            .collect();
+        let m = |id: u32| map.get(id as usize).copied().unwrap_or(0);
+        for e in other.entries {
+            if self.entries.len() >= MAX_ENTRIES {
+                self.capped = true;
+                return;
+            }
+            self.entries.push(Entry {
+                provider: m(e.provider),
+                computer: m(e.computer),
+                user: m(e.user),
+                channel: m(e.channel as u32).min(u16::MAX as u32) as u16,
+                ..e
+            });
+        }
+        self.capped |= other.capped;
+    }
+
     pub fn str(&self, id: u32) -> &str {
         self.strings.get(id)
     }

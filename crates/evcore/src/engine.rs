@@ -30,6 +30,12 @@ pub const MAX_FORMATTED: usize = 4096;
 pub const WORKERS: usize = 4;
 /// Rows the indexer reads per batch.
 pub const INDEX_BATCH: u32 = 1024;
+/// Readers that build the index of a large log in parallel.
+pub const INDEX_THREADS: usize = 3;
+/// Logs with at least this many events are indexed in parallel.
+pub const PARALLEL_INDEX_MIN: u64 = 50_000;
+/// Wait after the first page before indexing, so the first screen isn't slowed down.
+const INDEX_DELAY: Duration = Duration::from_millis(150);
 /// How often long jobs report progress.
 const PROGRESS_EVERY: Duration = Duration::from_millis(150);
 /// Most distinct values whose names are looked up for a sort or filter (task categories, users, ...).
@@ -1152,8 +1158,13 @@ fn index_job(inner: Arc<Inner>, generation: u64, log: Arc<dyn OpenLog>, ix: Arc<
             });
         }
     }
+    finish_index(&inner, generation, &ix, seekable);
+}
+
+/// Marks the index complete and tells the UI; applies a filter or sort that was waiting for it.
+fn finish_index(inner: &Arc<Inner>, generation: u64, ix: &RwLock<Index>, seekable: bool) {
     let (len, capped) = {
-        let mut w = write(&ix);
+        let mut w = write(ix);
         w.complete = true;
         (w.len() as u64, w.capped)
     };
@@ -1180,8 +1191,103 @@ fn index_job(inner: Arc<Inner>, generation: u64, log: Arc<dyn OpenLog>, ix: Arc<
         capped,
     });
     if need_view {
-        apply_view(&inner, inner.lock());
+        apply_view(inner, inner.lock());
     }
+}
+
+/// Builds the index of a large seekable log with several readers at once, each reading one range of positions,
+/// then joins their parts in order. Returns false if the log changed under it (the caller falls back to one reader).
+fn index_parallel(
+    inner: &Arc<Inner>,
+    generation: u64,
+    backend: &Arc<dyn Backend>,
+    id: &LogId,
+    ix: &RwLock<Index>,
+    total: u64,
+    anchor: Option<u64>,
+) -> Result<bool, Error> {
+    let total = total.min(crate::index::MAX_ENTRIES as u64);
+    let chunks = INDEX_THREADS as u64;
+    let span = total.div_ceil(chunks);
+    let done = AtomicU64::new(0);
+    let stale = || {
+        let s = inner.lock();
+        s.generation != generation || s.shutdown
+    };
+    let parts: Vec<Result<Option<Index>, Error>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..chunks)
+            .map(|k| {
+                let done = &done;
+                let stale = &stale;
+                scope.spawn(move || -> Result<Option<Index>, Error> {
+                    let reader = backend.open(id)?;
+                    // Line this reader's positions up with the pager's (events may have arrived in between).
+                    let skip = match anchor {
+                        Some(a) => {
+                            let head = reader.read_page(0, INDEX_BATCH)?;
+                            match head.iter().position(|r| r.record_id == a) {
+                                Some(i) => i as u64,
+                                None => return Ok(None),
+                            }
+                        }
+                        None => 0,
+                    };
+                    let (start, end) = (k * span, ((k + 1) * span).min(total));
+                    let mut part = Index::default();
+                    let mut pos = start;
+                    while pos < end {
+                        if stale() {
+                            return Ok(None);
+                        }
+                        let want = (end - pos).min(INDEX_BATCH as u64) as u32;
+                        let mut rows = reader.read_page(pos + skip, want)?;
+                        if rows.is_empty() {
+                            break;
+                        }
+                        if skip > 0 && reader.locator_is_position() {
+                            for r in rows.iter_mut() {
+                                r.locator -= skip;
+                            }
+                        }
+                        pos += rows.len() as u64;
+                        part.push(&rows);
+                        done.fetch_add(rows.len() as u64, Ordering::Relaxed);
+                    }
+                    Ok(Some(part))
+                })
+            })
+            .collect();
+        // Report progress while the readers work.
+        let mut last = Instant::now();
+        while !handles.iter().all(|h| h.is_finished()) {
+            std::thread::sleep(Duration::from_millis(20));
+            if last.elapsed() >= PROGRESS_EVERY {
+                last = Instant::now();
+                (inner.notify)(Notice::IndexProgress {
+                    generation,
+                    done: done.load(Ordering::Relaxed),
+                    total: Some(total),
+                });
+            }
+        }
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(Error::new("Internal error while indexing.")))
+            })
+            .collect()
+    });
+    let mut merged = Index::default();
+    for part in parts {
+        match part? {
+            Some(p) => merged.append(p),
+            None => return Ok(false),
+        }
+    }
+    merged.capped |= total < inner.lock().count;
+    *write(ix) = merged;
+    Ok(true)
 }
 
 /// Starts the indexer for the open log (once).
@@ -1199,7 +1305,29 @@ fn start_index(inner: &Arc<Inner>, s: &mut State) {
     let generation = s.generation;
     let seekable = log.seekable();
     let inner = inner.clone();
+    let (count, anchor) = (s.count, s.anchor);
     spawn("evcore-index", move || {
+        if seekable {
+            // Let the first screen finish drawing before competing with it for the Event Log service.
+            std::thread::sleep(INDEX_DELAY);
+            if inner.lock().generation != generation {
+                return;
+            }
+        }
+        if seekable && count >= PARALLEL_INDEX_MIN {
+            match index_parallel(&inner, generation, &backend, &id, &ix, count, anchor) {
+                Ok(true) => return finish_index(&inner, generation, &ix, true),
+                Ok(false) => {} // stale, or the log changed: one reader below handles both
+                Err(error) => {
+                    (inner.notify)(Notice::IndexFailed { generation, error });
+                    return;
+                }
+            }
+            if inner.lock().generation != generation {
+                return;
+            }
+            *write(&ix) = Index::default();
+        }
         // A seekable log gets its own reader so the index doesn't move the pager's cursor. A streamed log is read
         // only by the indexer.
         let reader = if seekable {

@@ -414,3 +414,17 @@ fn saves_filtered_events_as_csv_and_evtx_query() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn large_logs_are_indexed_in_parallel_and_in_order() {
+    let (e, rx) = engine(FakeBackend::new(180_001));
+    e.open(LogId::Channel("Big".into()));
+    let n = wait_for(&rx, |n| matches!(n, Notice::IndexReady { .. }));
+    assert!(
+        matches!(n, Notice::IndexReady { len: 180_001, .. }),
+        "{n:?}"
+    );
+    for i in [0u64, 1, 60_000, 60_001, 119_999, 120_000, 180_000] {
+        assert_eq!(e.with_row(i, |r| r.clone()), Some(fake_row(i)), "row {i}");
+    }
+}

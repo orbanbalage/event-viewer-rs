@@ -507,10 +507,7 @@ impl Compiled {
         {
             return false;
         }
-        if self.keywords != 0 && e.keywords & self.keywords == 0 {
-            return false;
-        }
-        true
+        self.keywords == 0 || e.keywords & self.keywords != 0
     }
 }
 
