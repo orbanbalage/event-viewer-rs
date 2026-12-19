@@ -1,3 +1,5 @@
+<img src="crates/evapp/assets/icon-256.png" width="96" align="right" alt="event-viewer-rs icon">
+
 # event-viewer-rs
 
 A fast, non-blocking replacement for the Windows Event Viewer, written in Rust.
@@ -25,6 +27,9 @@ More: See [docs/plan.md](docs/plan.md) and [docs/architecture.md](docs/architect
 - `crates/evcore`: the UI-independent engine (lazy paging, caches, worker threads) and the two readers:
   Modern (`Evt*` API, every log) and Classic (`ReadEventLogW`, classic logs only, optional).
 - `crates/evapp`: the Win32 app (`event-viewer-rs.exe`).
+- `crates/evapp/assets`: the app icon. `icon.svg` (32 px and up) and `icon-small.svg` (16 to 32 px) are the
+  sources; `app.ico` is rendered from them and compiled into the .exe through `app.rc`. The artwork is original
+  (a log sheet, a warning sign and an "RS" tag in Rust orange), not taken from Windows.
 
 ## Building
 

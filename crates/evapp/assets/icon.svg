@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- event-viewer-rs app icon. Original artwork: a log sheet with severity rows, a warning sign, and an "RS" tag. -->
+  <defs>
+    <linearGradient id="sheet" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e3e9f1"/>
+    </linearGradient>
+    <linearGradient id="bar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3b7dd8"/><stop offset="1" stop-color="#1f5fb8"/>
+    </linearGradient>
+    <linearGradient id="warn" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd84a"/><stop offset="1" stop-color="#f2b705"/>
+    </linearGradient>
+    <linearGradient id="rust" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e8582f"/><stop offset="1" stop-color="#b7410e"/>
+    </linearGradient>
+  </defs>
+  <!-- log sheet -->
+  <rect x="20" y="16" width="176" height="208" rx="16" fill="#1f3a5c" opacity="0.25" transform="translate(4 6)"/>
+  <rect x="20" y="16" width="176" height="208" rx="16" fill="url(#sheet)" stroke="#5b7290" stroke-width="4"/>
+  <path d="M20 32a16 16 0 0 1 16-16h144a16 16 0 0 1 16 16v20H20z" fill="url(#bar)"/>
+  <circle cx="40" cy="34" r="5" fill="#ffffff" opacity="0.85"/>
+  <circle cx="56" cy="34" r="5" fill="#ffffff" opacity="0.6"/>
+  <!-- event rows: info, warning, error, info -->
+  <g>
+    <circle cx="44" cy="78" r="8" fill="#2f74d0"/><rect x="60" y="73" width="112" height="10" rx="5" fill="#9fb1c7"/>
+    <circle cx="44" cy="108" r="8" fill="#f2b705"/><rect x="60" y="103" width="92" height="10" rx="5" fill="#9fb1c7"/>
+    <circle cx="44" cy="138" r="8" fill="#d23b2a"/><rect x="60" y="133" width="112" height="10" rx="5" fill="#9fb1c7"/>
+    
+  </g>
+  <!-- warning sign -->
+  <path d="M62 150 L112 238 H12 Z" fill="url(#warn)" stroke="#8a6500" stroke-width="6" stroke-linejoin="round"/>
+  <rect x="56" y="176" width="12" height="34" rx="5" fill="#3a2a00"/>
+  <circle cx="62" cy="223" r="7" fill="#3a2a00"/>
+  <!-- RS tag -->
+  <rect x="136" y="164" width="112" height="76" rx="18" fill="url(#rust)" stroke="#7a2a08" stroke-width="5"/>
+  <text x="192" y="220" text-anchor="middle" font-family="Inter, 'DejaVu Sans', Arial, sans-serif" font-weight="800" font-size="54" fill="#ffffff" letter-spacing="-1">RS</text>
+</svg>

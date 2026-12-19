@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- Hand-simplified 16-24 px version of icon.svg: log sheet with severity rows and an orange "RS" block. -->
+  <rect x="1" y="0.5" width="11" height="14" rx="1" fill="#ffffff" stroke="#5b7290"/>
+  <rect x="1" y="0.5" width="11" height="3" fill="#2a6cc8"/>
+  <rect x="2.5" y="5" width="2" height="2" fill="#2f74d0"/><rect x="5.5" y="5.5" width="5" height="1" fill="#8396ad"/>
+  <rect x="2.5" y="8" width="2" height="2" fill="#f2b705"/><rect x="5.5" y="8.5" width="3" height="1" fill="#8396ad"/>
+  <rect x="2.5" y="11" width="2" height="2" fill="#d23b2a"/>
+  <rect x="7" y="8" width="9" height="8" rx="1.5" fill="#c4481b"/>
+  <text x="11.5" y="14.3" text-anchor="middle" font-family="Inter, 'DejaVu Sans', sans-serif" font-weight="800" font-size="6.4" fill="#ffffff" letter-spacing="-0.3">RS</text>
+</svg>
