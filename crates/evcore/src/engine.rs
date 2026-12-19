@@ -115,10 +115,12 @@ pub enum Notice {
         searched: u64,
     },
     /// Find finished: the matching row, or `None`. `wrapped` if the search went past the end and started over.
+    /// `field` names where the text was found (like "Computer"), so a match outside the description makes sense.
     Found {
         generation: u64,
         row: Option<u64>,
         wrapped: bool,
+        field: &'static str,
     },
     /// Text for the clipboard (Copy).
     Copied {
@@ -1384,6 +1386,7 @@ fn find_job(inner: &Inner, seq: u64, needle: &str, from: Option<u64>, down: bool
             generation,
             row: None,
             wrapped: false,
+            field: "",
         });
         return;
     }
@@ -1421,16 +1424,17 @@ fn find_job(inner: &Inner, seq: u64, needle: &str, from: Option<u64>, down: bool
             None => Arc::new(log.format(&data).unwrap_or_default()),
         };
         let hay = [
-            data.level.label(),
-            time(data.time_created),
-            data.provider.clone(),
-            data.event_id.to_string(),
-            data.computer.clone(),
-            formatted.task_category.clone(),
-            formatted.user.clone(),
-            formatted.message.clone(),
+            ("Description", formatted.message.clone()),
+            ("Source", data.provider.clone()),
+            ("Event ID", data.event_id.to_string()),
+            ("Level", data.level.label()),
+            ("Date and Time", time(data.time_created)),
+            ("Task Category", formatted.task_category.clone()),
+            ("User", formatted.user.clone()),
+            ("Computer", data.computer.clone()),
         ];
-        if hay.iter().any(|h| h.to_lowercase().contains(needle)) {
+        if let Some((field, _)) = hay.iter().find(|(_, h)| h.to_lowercase().contains(needle)) {
+            let field = *field;
             let wrapped = match from {
                 Some(f) => (down && row <= f) || (!down && row >= f),
                 None => false,
@@ -1440,6 +1444,7 @@ fn find_job(inner: &Inner, seq: u64, needle: &str, from: Option<u64>, down: bool
                     generation,
                     row: Some(row),
                     wrapped,
+                    field,
                 });
             }
             return;
@@ -1457,6 +1462,7 @@ fn find_job(inner: &Inner, seq: u64, needle: &str, from: Option<u64>, down: bool
             generation,
             row: None,
             wrapped: false,
+            field: "",
         });
     }
 }

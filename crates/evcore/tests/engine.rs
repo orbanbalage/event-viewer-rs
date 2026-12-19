@@ -335,6 +335,7 @@ fn find_searches_descriptions_and_wraps() {
             Notice::Found {
                 row: Some(1500),
                 wrapped: false,
+                field: "Description",
                 ..
             }
         ),

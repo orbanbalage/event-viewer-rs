@@ -259,6 +259,9 @@ try {
     $id = if ($ids.Count) { $ids[0] } else { 0 }
     [W]::Command($script:main, 1020)
     $dlg = WaitDialog 'Filter Current Log'
+    # The <All Event IDs> / <All Users> hints are grey cue banners, not text you have to delete.
+    $hints = @(121, 124, 125) | ForEach-Object { [W]::GetText([W]::GetDlgItem($dlg, $_)) }
+    Check 'filter boxes start empty (hints are cue banners)' (-not ($hints -join '')) "texts: $($hints -join ' | ')"
     [W]::SetText([W]::GetDlgItem($dlg, 121), "$id")
     Shot '7a-filter-dialog'
     Press $dlg 1

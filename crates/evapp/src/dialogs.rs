@@ -117,34 +117,13 @@ impl FilterDlg {
         for (i, (level, _)) in FILTER_LEVELS.iter().enumerate() {
             set_checked(dlg, F_LEVEL + i as u16, f.levels.contains(level));
         }
+        // Empty boxes show grey hints (`<All Users>` and so on) that go away as soon as you type.
         set_text(dlg, F_SOURCES, &f.sources.join(","));
-        set_text(
-            dlg,
-            F_IDS,
-            if f.event_ids.trim().is_empty() {
-                ALL_IDS
-            } else {
-                &f.event_ids
-            },
-        );
+        set_text(dlg, F_IDS, f.event_ids.trim());
         set_text(dlg, F_TASKS, &f.tasks.join(","));
         set_text(dlg, F_KEYWORDS, &f.keywords.join(","));
-        let users = f.users.join(",");
-        set_text(
-            dlg,
-            F_USERS,
-            if users.is_empty() { ALL_USERS } else { &users },
-        );
-        let computers = f.computers.join(",");
-        set_text(
-            dlg,
-            F_COMPUTERS,
-            if computers.is_empty() {
-                ALL_COMPUTERS
-            } else {
-                &computers
-            },
-        );
+        set_text(dlg, F_USERS, &f.users.join(","));
+        set_text(dlg, F_COMPUTERS, &f.computers.join(","));
         self.enable_fields(dlg);
     }
 
@@ -228,6 +207,16 @@ impl Handler for FilterDlg {
             combo_add(dlg, F_LOGGED, label);
         }
         combo_add(dlg, F_LOGGED, "Custom range");
+        for (id, cue) in [
+            (F_SOURCES, "<All Event Sources>"),
+            (F_IDS, ALL_IDS),
+            (F_TASKS, "<All Task Categories>"),
+            (F_KEYWORDS, "<All Keywords>"),
+            (F_USERS, ALL_USERS),
+            (F_COMPUTERS, ALL_COMPUTERS),
+        ] {
+            set_cue(dlg, id, cue);
+        }
         for s in &self.input.sources {
             combo_add(dlg, F_SOURCES, s);
         }
@@ -322,7 +311,7 @@ pub fn filter(owner: HWND, input: FilterInput) -> Option<FilterOutput> {
         "Filter Current Log"
     };
     let top: i16 = if is_view { 58 } else { 7 };
-    let mut t = Template::new(title, 330, top + 262);
+    let mut t = Template::new(title, 330, top + 271);
     if is_view {
         t.label("Name:", 7, 9, 60, 10)
             .item("EDIT", "", F_NAME, EDIT, 75, 7, 248, 13)
@@ -377,7 +366,7 @@ pub fn filter(owner: HWND, input: FilterInput) -> Option<FilterOutput> {
         .label("Event IDs:", 7, y + 20, 66, 10)
         .item("EDIT", "", F_IDS, EDIT, 75, y + 18, 248, 13)
         .label(
-            "Numbers and ranges separated by commas. A minus sign excludes, e.g. 1,3,5-99,-76",
+            "Example: 1,3,5-99,-76  (ranges allowed; a minus sign excludes)",
             75,
             y + 33,
             248,

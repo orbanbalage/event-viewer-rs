@@ -1305,6 +1305,7 @@ fn handle_notices(a: &App) {
                 generation,
                 row,
                 wrapped,
+                field,
             } if generation == current && a.searching.get() => {
                 a.searching.set(false);
                 match row {
@@ -1315,7 +1316,11 @@ fn handle_notices(a: &App) {
                         } else {
                             ""
                         };
-                        set_status(a, 2, &format!("Found.{note} F3 finds the next one."));
+                        set_status(
+                            a,
+                            2,
+                            &format!("Found in {field}.{note} F3 finds the next one."),
+                        );
                     }
                     None => {
                         let text = a.find.borrow().0.clone();

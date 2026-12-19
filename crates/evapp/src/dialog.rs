@@ -269,6 +269,29 @@ pub fn set_text(dlg: HWND, id: u16, text: &str) {
     }
 }
 
+/// Grey hint text shown in an empty edit or combo box until the user types (like `<All Users>`).
+pub fn set_cue(dlg: HWND, id: u16, text: &str) {
+    const EM_SETCUEBANNER: u32 = 0x1501;
+    const CB_SETCUEBANNER: u32 = 0x1703;
+    let h = item(dlg, id);
+    let t = wide(text);
+    let combo = class_name(h).eq_ignore_ascii_case("ComboBox");
+    let (msg, w) = if combo {
+        (CB_SETCUEBANNER, 0)
+    } else {
+        // wParam 1: keep showing the hint while the empty box has focus, until something is typed.
+        (EM_SETCUEBANNER, 1)
+    };
+    send(h, msg, w, t.as_ptr() as isize);
+}
+
+fn class_name(h: HWND) -> String {
+    let mut buf = [0u16; 64];
+    // SAFETY: `buf` is a writable slice; the windows crate passes its length.
+    let n = unsafe { GetClassNameW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..(n.max(0) as usize).min(buf.len())])
+}
+
 pub fn checked(dlg: HWND, id: u16) -> bool {
     send(item(dlg, id), BM_GETCHECK, 0, 0) == 1
 }
