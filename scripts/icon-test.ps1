@@ -129,9 +129,9 @@ foreach ($c in $cases) {
 
 # Contact sheet: every image at 1:1, on light and dark backgrounds.
 if ($images.Count) {
-    $width = ($images | Measure-Object -Property Size -Sum).Sum + 12 * $images.Count + 12
+    $width = [int](($images | Measure-Object -Property Size -Sum).Sum + 12 * $images.Count + 12)
     $rowH = 256 + 24
-    $sheet = New-Object System.Drawing.Bitmap $width, (2 * $rowH)
+    $sheet = [System.Drawing.Bitmap]::new($width, 2 * $rowH)
     $g = [System.Drawing.Graphics]::FromImage($sheet)
     $g.FillRectangle([System.Drawing.Brushes]::White, 0, 0, $width, $rowH)
     $g.FillRectangle((New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(32, 32, 32))), 0, $rowH, $width, $rowH)
@@ -182,7 +182,7 @@ try {
         [Win]::SetForegroundWindow($hwnd) | Out-Null
         Start-Sleep -Seconds 2
         $r = New-Object Win+RECT; [Win]::GetWindowRect($hwnd, [ref]$r) | Out-Null
-        $bmp = New-Object System.Drawing.Bitmap ($r.Right - $r.Left), ($r.Bottom - $r.Top)
+        $bmp = [System.Drawing.Bitmap]::new([int]($r.Right - $r.Left), [int]($r.Bottom - $r.Top))
         $g = [System.Drawing.Graphics]::FromImage($bmp)
         $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
         $bmp.Save((Join-Path $OutDir "$k.png"), [System.Drawing.Imaging.ImageFormat]::Png)
