@@ -10,10 +10,12 @@
        Medium icons, Tiles         48 60 72 84 96
        Large icons                 96 120 144 168 192
        Extra large icons           256
+     plus in-between sizes from Ctrl + mouse wheel zoom (40 to 240).
      Each image must be our icon (Rust-orange tag and blue book present, so not the stock .exe icon) and must
      fill the square (opaque area at least 80 % wide and tall, so not a smaller frame drawn in the middle).
   2. Opens an Explorer window on target\release and screenshots it in each view (Small, Medium, Large and Extra
-     large icons, Details), for a person to look at. This part only warns if Explorer can't be driven.
+     large icons, Details, and Ctrl + wheel zoom at 128, 192 and 224 px), for a person to look at. Captures the
+     window itself with PrintWindow, so other windows on top don't end up in the images. This part only warns if Explorer can't be driven.
 
   Saves every image and a contact sheet (icon-sheet.png) to -OutDir. Exits 1 if any check in part 1 fails.
 #>
@@ -106,6 +108,8 @@ $scales = 100, 125, 150, 175, 200
 $cases = @()
 foreach ($v in $views.Keys) { foreach ($s in $scales) { $cases += [pscustomobject]@{ View = $v; Scale = $s; Size = [int][math]::Round($views[$v] * $s / 100) } } }
 $cases += [pscustomobject]@{ View = 'extralarge'; Scale = 100; Size = 256 }
+# Ctrl + mouse wheel zooms Explorer's icon view through any size between the presets.
+foreach ($z in 40, 56, 80, 112, 128, 160, 176, 208, 224, 240) { $cases += [pscustomobject]@{ View = 'zoom'; Scale = 100; Size = $z } }
 
 $images = @()
 foreach ($c in $cases) {
@@ -158,6 +162,8 @@ public static class Win {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hgt, bool repaint);
+    // PW_RENDERFULLCONTENT (2): draws the window even when it is covered or Windows refused to bring it to the front.
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
 }
 '@
 try {
@@ -174,7 +180,8 @@ try {
     [Win]::MoveWindow($hwnd, 0, 0, 1400, 900, $true) | Out-Null
     # FOLDERVIEWMODE: 1 icons, 4 details. Icon sizes match Explorer's View menu.
     $modes = [ordered]@{ 'explorer-small' = @(1, 16); 'explorer-medium' = @(1, 48); 'explorer-large' = @(1, 96);
-                         'explorer-extralarge' = @(1, 256); 'explorer-details' = @(4, 16) }
+                         'explorer-extralarge' = @(1, 256); 'explorer-details' = @(4, 16);
+                         'explorer-zoom-128' = @(1, 128); 'explorer-zoom-192' = @(1, 192); 'explorer-zoom-224' = @(1, 224) }
     foreach ($k in $modes.Keys) {
         $win.Document.CurrentViewMode = $modes[$k][0]
         $win.Document.IconSize = $modes[$k][1]
@@ -184,7 +191,10 @@ try {
         $r = New-Object Win+RECT; [Win]::GetWindowRect($hwnd, [ref]$r) | Out-Null
         $bmp = [System.Drawing.Bitmap]::new([int]($r.Right - $r.Left), [int]($r.Bottom - $r.Top))
         $g = [System.Drawing.Graphics]::FromImage($bmp)
-        $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
+        $dc = $g.GetHdc()
+        $ok = [Win]::PrintWindow($hwnd, $dc, 2)
+        $g.ReleaseHdc($dc)
+        if (-not $ok) { throw "PrintWindow failed" }
         $bmp.Save((Join-Path $OutDir "$k.png"), [System.Drawing.Imaging.ImageFormat]::Png)
         $g.Dispose(); $bmp.Dispose()
         Write-Host "saved $k.png"
