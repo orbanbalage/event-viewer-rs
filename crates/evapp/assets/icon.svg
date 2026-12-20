@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-<!-- event-viewer-rs app icon, drawn from scratch: a spiral-bound log book, a warning sign, an error badge and an "RS" tag
+<!-- event-viewer-rs app icon, drawn from scratch: a spiral-bound log book, a warning sign, an error badge and an "rs" tag
      (Alfa Slab One, OFL, converted to outlines; Rust orange #D34516). -->
 <defs>
 <linearGradient id="cover" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3f8ae6"/><stop offset="1" stop-color="#1b4f9e"/></linearGradient>
@@ -24,5 +24,5 @@
 <path d="M64 140 L114 234 H14 Z" fill="url(#warn)" stroke="#8a6500" stroke-width="6" stroke-linejoin="round"/>
 <rect x="58" y="166" width="12" height="38" rx="5" fill="#3a2a00"/><circle cx="64" cy="219" r="7" fill="#3a2a00"/>
 <rect x="124" y="160" width="126" height="84" rx="16" fill="url(#rust)" stroke="#7a2508" stroke-width="5"/>
-<path transform="translate(143.42 225.00) scale(0.05913)" d="M20 -164H70V-614H20V-778H479Q608 -778 676.0 -725.0Q744 -672 744 -553Q744 -486 717.0 -437.0Q690 -388 640 -369L641 -359Q737 -344 737 -241V-164H784V0H467V-235Q467 -274 455.5 -294.0Q444 -314 419.5 -321.0Q395 -328 350 -328V-164H416V0H20ZM404 -450Q433 -450 447.5 -465.5Q462 -481 462 -514V-550Q462 -583 447.5 -598.5Q433 -614 404 -614H350V-450Z M817 -40V-238H1037Q1037 -207 1051.0 -193.0Q1065 -179 1102 -179Q1133 -179 1146.5 -188.5Q1160 -198 1160 -217Q1160 -233 1147.0 -244.5Q1134 -256 1102 -268L1016 -298Q905 -340 856.5 -397.0Q808 -454 808 -551Q808 -669 885.5 -730.5Q963 -792 1144 -792Q1231 -792 1307.5 -774.5Q1384 -757 1431 -728V-549H1231Q1231 -599 1169 -599Q1139 -599 1126.5 -591.5Q1114 -584 1114 -565Q1114 -548 1128.5 -538.0Q1143 -528 1176 -517L1263 -487Q1369 -451 1417.5 -393.5Q1466 -336 1466 -243Q1466 -116 1380.5 -51.0Q1295 14 1130 14Q1034 14 948.5 -2.5Q863 -19 817 -40Z" fill="#ffffff"/>
+<path transform="translate(140.16 226.75) scale(0.08904)" d="M513 -556V-365Q472 -382 425 -382Q362 -382 328.0 -349.0Q294 -316 294 -251V-164H384V0H20V-164H64V-392H20V-556H294V-483Q322 -525 358.0 -547.5Q394 -570 445 -570Q465 -570 483.0 -566.0Q501 -562 513 -556Z M545 -26V-174H707V-164Q707 -116 768 -116Q822 -116 822 -153Q822 -173 806.5 -183.0Q791 -193 752 -200L702 -209Q545 -237 545 -387Q545 -474 611.0 -522.0Q677 -570 789 -570Q914 -570 1000 -528V-389H848V-399Q848 -419 834.5 -429.5Q821 -440 795 -440Q745 -440 745 -408Q745 -391 759.0 -382.0Q773 -373 810 -365L867 -354Q956 -337 994.0 -291.0Q1032 -245 1032 -173Q1032 -82 968.5 -34.0Q905 14 788 14Q662 14 545 -26Z" fill="#ffffff"/>
 </svg>
