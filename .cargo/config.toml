@@ -1,0 +1,7 @@
+# Link the C runtime statically, so event-viewer-rs.exe runs on a clean Windows install without the Visual C++
+# Redistributable (VCRUNTIME140.dll). Found by the UI walk in a fresh Windows Sandbox (scripts\sandbox-ui-test.ps1).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
