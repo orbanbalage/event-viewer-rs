@@ -1,37 +1,28 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <!-- event-viewer-rs app icon. Original artwork: a log sheet with severity rows, a warning sign, and an "RS" tag. -->
-  <defs>
-    <linearGradient id="sheet" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e3e9f1"/>
-    </linearGradient>
-    <linearGradient id="bar" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#3b7dd8"/><stop offset="1" stop-color="#1f5fb8"/>
-    </linearGradient>
-    <linearGradient id="warn" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffd84a"/><stop offset="1" stop-color="#f2b705"/>
-    </linearGradient>
-    <linearGradient id="rust" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#e8582f"/><stop offset="1" stop-color="#b7410e"/>
-    </linearGradient>
-  </defs>
-  <!-- log sheet -->
-  <rect x="20" y="16" width="176" height="208" rx="16" fill="#1f3a5c" opacity="0.25" transform="translate(4 6)"/>
-  <rect x="20" y="16" width="176" height="208" rx="16" fill="url(#sheet)" stroke="#5b7290" stroke-width="4"/>
-  <path d="M20 32a16 16 0 0 1 16-16h144a16 16 0 0 1 16 16v20H20z" fill="url(#bar)"/>
-  <circle cx="40" cy="34" r="5" fill="#ffffff" opacity="0.85"/>
-  <circle cx="56" cy="34" r="5" fill="#ffffff" opacity="0.6"/>
-  <!-- event rows: info, warning, error, info -->
-  <g>
-    <circle cx="44" cy="78" r="8" fill="#2f74d0"/><rect x="60" y="73" width="112" height="10" rx="5" fill="#9fb1c7"/>
-    <circle cx="44" cy="108" r="8" fill="#f2b705"/><rect x="60" y="103" width="92" height="10" rx="5" fill="#9fb1c7"/>
-    <circle cx="44" cy="138" r="8" fill="#d23b2a"/><rect x="60" y="133" width="112" height="10" rx="5" fill="#9fb1c7"/>
-    
-  </g>
-  <!-- warning sign -->
-  <path d="M62 150 L112 238 H12 Z" fill="url(#warn)" stroke="#8a6500" stroke-width="6" stroke-linejoin="round"/>
-  <rect x="56" y="176" width="12" height="34" rx="5" fill="#3a2a00"/>
-  <circle cx="62" cy="223" r="7" fill="#3a2a00"/>
-  <!-- RS tag -->
-  <rect x="136" y="164" width="112" height="76" rx="18" fill="url(#rust)" stroke="#7a2a08" stroke-width="5"/>
-  <text x="192" y="220" text-anchor="middle" font-family="Inter, 'DejaVu Sans', Arial, sans-serif" font-weight="800" font-size="54" fill="#ffffff" letter-spacing="-1">RS</text>
+<!-- event-viewer-rs app icon, drawn from scratch: a spiral-bound log book, a warning sign, an error badge and an "RS" tag
+     (Alfa Slab One, OFL, converted to outlines; Rust orange #D34516). -->
+<defs>
+<linearGradient id="cover" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3f8ae6"/><stop offset="1" stop-color="#1b4f9e"/></linearGradient>
+<linearGradient id="warn" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe066"/><stop offset="1" stop-color="#f5b800"/></linearGradient>
+<linearGradient id="err" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ef5350"/><stop offset="1" stop-color="#b71c1c"/></linearGradient>
+<linearGradient id="rust" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e25a2c"/><stop offset="1" stop-color="#D34516"/></linearGradient>
+</defs>
+<rect x="44" y="22" width="166" height="204" rx="12" fill="#0d2b55" opacity="0.22" transform="translate(5 6)"/>
+<rect x="52" y="26" width="160" height="196" rx="10" fill="#f7f8fa" stroke="#8a95a3" stroke-width="3"/>
+<rect x="44" y="18" width="160" height="200" rx="12" fill="url(#cover)" stroke="#123c7a" stroke-width="4"/>
+<rect x="84" y="50" width="96" height="40" rx="6" fill="#ffffff" opacity="0.92"/>
+<rect x="94" y="62" width="76" height="6" rx="3" fill="#7d93b2"/><rect x="94" y="74" width="52" height="6" rx="3" fill="#7d93b2"/>
+<rect x="35.6" y="35.0" width="28.8" height="9.9" rx="5.0" fill="#e9edf2" stroke="#55606e" stroke-width="3"/>
+<rect x="35.6" y="61.0" width="28.8" height="9.9" rx="5.0" fill="#e9edf2" stroke="#55606e" stroke-width="3"/>
+<rect x="35.6" y="87.0" width="28.8" height="9.9" rx="5.0" fill="#e9edf2" stroke="#55606e" stroke-width="3"/>
+<rect x="35.6" y="113.0" width="28.8" height="9.9" rx="5.0" fill="#e9edf2" stroke="#55606e" stroke-width="3"/>
+<rect x="35.6" y="139.1" width="28.8" height="9.9" rx="5.0" fill="#e9edf2" stroke="#55606e" stroke-width="3"/>
+<rect x="35.6" y="165.1" width="28.8" height="9.9" rx="5.0" fill="#e9edf2" stroke="#55606e" stroke-width="3"/>
+<rect x="35.6" y="191.1" width="28.8" height="9.9" rx="5.0" fill="#e9edf2" stroke="#55606e" stroke-width="3"/>
+<circle cx="196" cy="62" r="36" fill="url(#err)" stroke="#7f1010" stroke-width="5"/>
+<path d="M180 46 L212 78 M212 46 L180 78" stroke="#ffffff" stroke-width="11" stroke-linecap="round"/>
+<path d="M64 140 L114 234 H14 Z" fill="url(#warn)" stroke="#8a6500" stroke-width="6" stroke-linejoin="round"/>
+<rect x="58" y="166" width="12" height="38" rx="5" fill="#3a2a00"/><circle cx="64" cy="219" r="7" fill="#3a2a00"/>
+<rect x="124" y="160" width="126" height="84" rx="16" fill="url(#rust)" stroke="#7a2508" stroke-width="5"/>
+<path transform="translate(143.42 225.00) scale(0.05913)" d="M20 -164H70V-614H20V-778H479Q608 -778 676.0 -725.0Q744 -672 744 -553Q744 -486 717.0 -437.0Q690 -388 640 -369L641 -359Q737 -344 737 -241V-164H784V0H467V-235Q467 -274 455.5 -294.0Q444 -314 419.5 -321.0Q395 -328 350 -328V-164H416V0H20ZM404 -450Q433 -450 447.5 -465.5Q462 -481 462 -514V-550Q462 -583 447.5 -598.5Q433 -614 404 -614H350V-450Z M817 -40V-238H1037Q1037 -207 1051.0 -193.0Q1065 -179 1102 -179Q1133 -179 1146.5 -188.5Q1160 -198 1160 -217Q1160 -233 1147.0 -244.5Q1134 -256 1102 -268L1016 -298Q905 -340 856.5 -397.0Q808 -454 808 -551Q808 -669 885.5 -730.5Q963 -792 1144 -792Q1231 -792 1307.5 -774.5Q1384 -757 1431 -728V-549H1231Q1231 -599 1169 -599Q1139 -599 1126.5 -591.5Q1114 -584 1114 -565Q1114 -548 1128.5 -538.0Q1143 -528 1176 -517L1263 -487Q1369 -451 1417.5 -393.5Q1466 -336 1466 -243Q1466 -116 1380.5 -51.0Q1295 14 1130 14Q1034 14 948.5 -2.5Q863 -19 817 -40Z" fill="#ffffff"/>
 </svg>

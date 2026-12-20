@@ -1,10 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
-  <!-- Hand-simplified 16-24 px version of icon.svg: log sheet with severity rows and an orange "RS" block. -->
-  <rect x="1" y="0.5" width="11" height="14" rx="1" fill="#ffffff" stroke="#5b7290"/>
-  <rect x="1" y="0.5" width="11" height="3" fill="#2a6cc8"/>
-  <rect x="2.5" y="5" width="2" height="2" fill="#2f74d0"/><rect x="5.5" y="5.5" width="5" height="1" fill="#8396ad"/>
-  <rect x="2.5" y="8" width="2" height="2" fill="#f2b705"/><rect x="5.5" y="8.5" width="3" height="1" fill="#8396ad"/>
-  <rect x="2.5" y="11" width="2" height="2" fill="#d23b2a"/>
-  <rect x="7" y="8" width="9" height="8" rx="1.5" fill="#c4481b"/>
-  <text x="11.5" y="14.3" text-anchor="middle" font-family="Inter, 'DejaVu Sans', sans-serif" font-weight="800" font-size="6.4" fill="#ffffff" letter-spacing="-0.3">RS</text>
+<!-- Hand-simplified 16-32 px version of icon.svg: the log book and the "RS" tag only. -->
+<rect x="3.5" y="1" width="9" height="12.5" rx="0.8" fill="#f7f8fa" stroke="#8a95a3" stroke-width="0.6"/>
+<rect x="2.5" y="0.5" width="9.5" height="12.5" rx="1" fill="#2a66c4" stroke="#123c7a" stroke-width="0.7"/>
+<rect x="2" y="2.2" width="2" height="0.9" rx="0.45" fill="#e9edf2"/><rect x="2" y="5" width="2" height="0.9" rx="0.45" fill="#e9edf2"/><rect x="2" y="7.8" width="2" height="0.9" rx="0.45" fill="#e9edf2"/>
+<rect x="5.5" y="2.3" width="5" height="2.4" rx="0.4" fill="#ffffff"/>
+<rect x="5" y="8.2" width="11" height="7.8" rx="1.3" fill="#D34516"/>
+<path transform="translate(6.14 14.40) scale(0.00591)" d="M20 -164H70V-614H20V-778H479Q608 -778 676.0 -725.0Q744 -672 744 -553Q744 -486 717.0 -437.0Q690 -388 640 -369L641 -359Q737 -344 737 -241V-164H784V0H467V-235Q467 -274 455.5 -294.0Q444 -314 419.5 -321.0Q395 -328 350 -328V-164H416V0H20ZM404 -450Q433 -450 447.5 -465.5Q462 -481 462 -514V-550Q462 -583 447.5 -598.5Q433 -614 404 -614H350V-450Z M817 -40V-238H1037Q1037 -207 1051.0 -193.0Q1065 -179 1102 -179Q1133 -179 1146.5 -188.5Q1160 -198 1160 -217Q1160 -233 1147.0 -244.5Q1134 -256 1102 -268L1016 -298Q905 -340 856.5 -397.0Q808 -454 808 -551Q808 -669 885.5 -730.5Q963 -792 1144 -792Q1231 -792 1307.5 -774.5Q1384 -757 1431 -728V-549H1231Q1231 -599 1169 -599Q1139 -599 1126.5 -591.5Q1114 -584 1114 -565Q1114 -548 1128.5 -538.0Q1143 -528 1176 -517L1263 -487Q1369 -451 1417.5 -393.5Q1466 -336 1466 -243Q1466 -116 1380.5 -51.0Q1295 14 1130 14Q1034 14 948.5 -2.5Q863 -19 817 -40Z" fill="#ffffff"/>
 </svg>
