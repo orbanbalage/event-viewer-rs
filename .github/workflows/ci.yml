@@ -28,6 +28,15 @@ jobs:
       - name: UI test (sort, splitters, new-event notice, filter, find, properties, copy)
         shell: powershell
         run: .\scripts\ui-test.ps1 -OutDir "$env:RUNNER_TEMP\ui-test"
+      - name: Icon test (shell icon at every Explorer view size and display scale, Explorer screenshots)
+        shell: powershell
+        run: .\scripts\icon-test.ps1 -OutDir "$env:RUNNER_TEMP\icon-test"
+      - name: Upload icon test images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: icon-test-images
+          path: ${{ runner.temp }}/icon-test
       - name: Upload UI test screenshots
         if: always()
         uses: actions/upload-artifact@v4
