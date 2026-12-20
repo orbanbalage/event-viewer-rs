@@ -21,8 +21,10 @@ fn main() {
 #[cfg(windows)]
 mod bench {
     use evcore::classic::ClassicBackend;
+    use evcore::engine::{Engine, Notice};
     use evcore::modern::ModernBackend;
     use evcore::{Backend, LogId};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
     const PAGE: u32 = 256;
@@ -58,30 +60,126 @@ mod bench {
         if logs.is_empty() {
             logs = vec!["System".into(), "Application".into()];
         }
-        let readers: Vec<Box<dyn Backend>> = vec![
-            Box::new(ModernBackend::new()),
-            Box::new(ClassicBackend::new()),
+        let readers: Vec<Arc<dyn Backend>> = vec![
+            Arc::new(ModernBackend::new()),
+            Arc::new(ClassicBackend::new()),
         ];
 
         println!(
-            "| Log | Reader | Events | Open (ms) | First page (ms) | Jump p50 / p95 (ms) | Scroll (rows/s) | Format (ms/row) | Full read (s) | Full read (rows/s) |"
+            "| Log | Reader | Events | Open (ms) | First page (ms) | Jump p50 / p95 (ms) | Scroll (rows/s) | Format (ms/row) | Full read (s) | Full read (rows/s) | Index (s) | Index (MB) |"
         );
-        println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+        println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        let mut scaling = Vec::new();
         for log in &logs {
             let id = LogId::Channel(log.clone());
             for reader in &readers {
                 if !reader.supports(&id) {
                     continue;
                 }
-                match measure(reader.as_ref(), &id) {
-                    Ok(row) => println!("{row}"),
-                    Err(e) => println!("| {log} | {} | error: {e} | | | | | | | |", reader.name()),
+                match measure(reader, &id) {
+                    Ok(row) => {
+                        println!("{row}");
+                        scaling.push((log.clone(), reader.clone()));
+                    }
+                    Err(e) => println!(
+                        "| {log} | {} | error: {e} | | | | | | | | | |",
+                        reader.name()
+                    ),
                 }
+            }
+        }
+
+        // How a full read scales with parallel readers (large logs only): shows whether the reader or the
+        // event log service is the bottleneck.
+        println!();
+        println!("| Log | Reader | 1 reader (s) | 2 readers (s) | 3 readers (s) | 4 readers (s) |");
+        println!("|---|---|---:|---:|---:|---:|");
+        for (log, reader) in scaling {
+            let id = LogId::Channel(log.clone());
+            let mut cells = Vec::new();
+            for n in 1..=4u64 {
+                cells.push(match parallel_read(reader.as_ref(), &id, n) {
+                    Ok(Some(d)) => format!("{:.2}", d.as_secs_f64()),
+                    Ok(None) => break,
+                    Err(e) => format!("error: {e}"),
+                });
+            }
+            if !cells.is_empty() {
+                println!("| {log} | {} | {} |", reader.name(), cells.join(" | "));
             }
         }
     }
 
-    fn measure(reader: &dyn Backend, id: &LogId) -> Result<String, evcore::Error> {
+    /// Reads the whole log with `n` readers, each over its own slice. `None` for small logs.
+    fn parallel_read(
+        reader: &dyn Backend,
+        id: &LogId,
+        n: u64,
+    ) -> Result<Option<Duration>, evcore::Error> {
+        let total = reader.open(id)?.count().unwrap_or(0).min(FULL_READ_CAP);
+        if total < 50_000 {
+            return Ok(None);
+        }
+        let span = total.div_ceil(n);
+        let t = Instant::now();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..n)
+                .map(|k| {
+                    scope.spawn(move || -> Result<(), evcore::Error> {
+                        let log = reader.open(id)?;
+                        let (mut pos, end) = (k * span, ((k + 1) * span).min(total));
+                        while pos < end {
+                            let page = log.read_page(pos, (end - pos).min(1024) as u32)?;
+                            if page.is_empty() {
+                                break;
+                            }
+                            pos += page.len() as u64;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            handles.into_iter().try_for_each(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(evcore::Error::new("panic")))
+            })
+        })?;
+        Ok(Some(t.elapsed()))
+    }
+
+    fn engine_index(
+        reader: Arc<dyn Backend>,
+        id: &LogId,
+    ) -> Result<(Duration, u64), evcore::Error> {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let engine = Engine::new(vec![reader], move |n| {
+            let _ = tx.lock().unwrap().send(n);
+        });
+        let t = Instant::now();
+        let generation = engine.open(id.clone());
+        loop {
+            match rx.recv_timeout(Duration::from_secs(600)) {
+                Ok(Notice::IndexReady {
+                    generation: g, len, ..
+                }) if g == generation => {
+                    return Ok((t.elapsed(), len));
+                }
+                Ok(Notice::IndexFailed {
+                    generation: g,
+                    error,
+                }) if g == generation => return Err(error),
+                Ok(Notice::OpenFailed {
+                    generation: g,
+                    error,
+                }) if g == generation => return Err(error),
+                Ok(_) => {}
+                Err(_) => return Err(evcore::Error::new("index timed out")),
+            }
+        }
+    }
+
+    fn measure(reader: &Arc<dyn Backend>, id: &LogId) -> Result<String, evcore::Error> {
         let t = Instant::now();
         let log = reader.open(id)?;
         let open = t.elapsed();
@@ -141,8 +239,14 @@ mod bench {
         let full = t.elapsed();
         let full_rate = pos as f64 / full.as_secs_f64().max(1e-9);
 
+        // The background index as the engine builds it: from opening the log to IndexReady,
+        // including the short delay that keeps the first page fast and the parallel readers.
+        let (index_time, index_len) = engine_index(reader.clone(), id)?;
+        let index_mb =
+            (index_len as usize * std::mem::size_of::<evcore::index::Entry>()) as f64 / 1e6;
+
         Ok(format!(
-            "| {} | {} | {} | {} | {} | {} / {} | {:.0} | {:.2} | {:.2} | {:.0} |",
+            "| {} | {} | {} | {} | {} | {} / {} | {:.0} | {:.2} | {:.2} | {:.0} | {:.2} | {:.1} |",
             id,
             reader.name(),
             count,
@@ -154,6 +258,8 @@ mod bench {
             format_per_row.as_secs_f64() * 1000.0,
             full.as_secs_f64(),
             full_rate,
+            index_time.as_secs_f64(),
+            index_mb,
         ))
     }
 }

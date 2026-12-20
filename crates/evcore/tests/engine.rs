@@ -1,6 +1,7 @@
 use evcore::engine::{Engine, Notice, PAGE_LEN};
 use evcore::fake::{FakeBackend, fake_row};
-use evcore::{Backend, LogId};
+use evcore::model::Level;
+use evcore::{Backend, Column, ExportFormat, Filter, LogId, Sort, ViewFilter, ViewSpec};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -150,4 +151,281 @@ fn no_new_events_notice_when_count_is_unchanged() {
         rx.try_iter()
             .all(|n| !matches!(n, Notice::NewEvents { .. }))
     );
+}
+
+fn wait_index(rx: &Receiver<Notice>) {
+    wait_for(rx, |n| matches!(n, Notice::IndexReady { .. }));
+}
+
+fn view_ready(rx: &Receiver<Notice>) -> u64 {
+    match wait_for(rx, |n| {
+        matches!(n, Notice::ViewReady { pending: false, .. })
+    }) {
+        Notice::ViewReady { len, .. } => len,
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn index_fills_behind_the_first_page() {
+    let (e, rx) = engine(FakeBackend::new(50_000));
+    e.open(LogId::Channel("Application".into()));
+    wait_for(&rx, |n| matches!(n, Notice::PageReady { first: 0, .. }));
+    let n = wait_for(&rx, |n| matches!(n, Notice::IndexReady { .. }));
+    assert!(matches!(
+        n,
+        Notice::IndexReady {
+            len: 50_000,
+            capped: false,
+            ..
+        }
+    ));
+    assert_eq!(e.index_status(), (50_000, true));
+    // Rows far from the first page come from the index without reading pages.
+    assert_eq!(e.with_row(40_000, |r| r.clone()), Some(fake_row(40_000)));
+}
+
+#[test]
+fn filter_by_level_and_id_runs_on_the_index() {
+    let (e, rx) = engine(FakeBackend::new(10_000));
+    e.open(LogId::Channel("Application".into()));
+    wait_index(&rx);
+    let filter = Filter {
+        levels: vec![Level::Error],
+        event_ids: "1-100".into(),
+        ..Default::default()
+    };
+    e.set_view(ViewSpec {
+        filter: ViewFilter::Fields(filter),
+        ..Default::default()
+    });
+    let len = view_ready(&rx);
+    let want: Vec<u64> = (0..10_000)
+        .filter(|&i| {
+            let r = fake_row(i);
+            r.level == Level::Error && (1..=100).contains(&r.event_id)
+        })
+        .collect();
+    assert_eq!(len, want.len() as u64);
+    assert_eq!(e.rows(), len);
+    let got: Vec<u64> = (0..len).map(|r| e.position(r).unwrap()).collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn filter_set_before_the_index_waits_for_it() {
+    let mut backend = FakeBackend::new(20_000);
+    backend.page_delay = Duration::from_millis(5);
+    let (e, rx) = engine(backend);
+    e.open(LogId::Channel("Application".into()));
+    wait_for(&rx, |n| matches!(n, Notice::Opened { .. }));
+    e.set_view(ViewSpec {
+        filter: ViewFilter::Fields(Filter {
+            event_ids: "7".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let n = wait_for(&rx, |n| matches!(n, Notice::ViewReady { .. }));
+    assert!(matches!(
+        n,
+        Notice::ViewReady {
+            pending: true,
+            len: 0,
+            ..
+        }
+    ));
+    let len = view_ready(&rx);
+    assert_eq!(
+        len,
+        (0..20_000).filter(|&i| fake_row(i).event_id == 7).count() as u64
+    );
+}
+
+#[test]
+fn xml_query_filter_maps_records_to_rows() {
+    let (e, rx) = engine(FakeBackend::new(30_000));
+    e.open(LogId::Channel("Application".into()));
+    wait_index(&rx);
+    e.set_view(ViewSpec {
+        filter: ViewFilter::Query("*[System[(EventID=42)]]".into()),
+        ..Default::default()
+    });
+    let len = view_ready(&rx);
+    let want: Vec<u64> = (0..30_000)
+        .filter(|&i| fake_row(i).event_id == 42)
+        .collect();
+    assert_eq!(len, want.len() as u64);
+    assert_eq!(e.position(1), Some(want[1]));
+}
+
+#[test]
+fn sort_by_any_column_and_back() {
+    let (e, rx) = engine(FakeBackend::new(5_000));
+    e.open(LogId::Channel("Application".into()));
+    wait_index(&rx);
+    e.set_view(ViewSpec {
+        sort: Sort {
+            column: Column::EventId,
+            ascending: true,
+        },
+        ..Default::default()
+    });
+    assert_eq!(view_ready(&rx), 5_000);
+    let ids: Vec<u32> = (0..5_000)
+        .map(|r| e.with_row(e.position(r).unwrap(), |x| x.event_id).unwrap())
+        .collect();
+    assert!(ids.windows(2).all(|w| w[0] <= w[1]));
+    // Task Category needs names from the formatter.
+    e.set_view(ViewSpec {
+        sort: Sort {
+            column: Column::TaskCategory,
+            ascending: false,
+        },
+        ..Default::default()
+    });
+    view_ready(&rx);
+    let first = e.with_row(e.position(0).unwrap(), |x| x.task).unwrap();
+    assert_eq!(first, 2, "\"Task 2\" sorts last, so first when descending");
+    // Date, oldest first, needs no index.
+    e.set_view(ViewSpec {
+        sort: Sort {
+            column: Column::DateTime,
+            ascending: true,
+        },
+        ..Default::default()
+    });
+    view_ready(&rx);
+    assert_eq!(e.position(0), Some(4_999));
+}
+
+#[test]
+fn streamed_logs_are_served_from_the_index_and_sorted_by_date() {
+    let mut backend = FakeBackend::new(3_000);
+    backend.counted = false;
+    let (e, rx) = engine(backend);
+    e.open(LogId::Query {
+        name: "View".into(),
+        xml: "<QueryList/>".into(),
+    });
+    wait_for(&rx, |n| {
+        matches!(n, Notice::CountChanged { complete: true, .. })
+    });
+    assert_eq!(view_ready(&rx), 3_000);
+    assert_eq!(e.count(), (3_000, true));
+    // fake rows get older with position, so newest first is position order.
+    assert_eq!(e.position(0), Some(0));
+    assert_eq!(
+        e.with_row(2_999, |r| r.record_id),
+        Some(fake_row(2_999).record_id)
+    );
+}
+
+#[test]
+fn find_searches_descriptions_and_wraps() {
+    let (e, rx) = engine(FakeBackend::new(2_000));
+    e.open(LogId::Channel("Application".into()));
+    wait_index(&rx);
+    // Fake messages are "Event <id>"; ids are position % 9000.
+    e.find("event 1500", None, true);
+    let n = wait_for(&rx, |n| matches!(n, Notice::Found { .. }));
+    assert!(
+        matches!(
+            n,
+            Notice::Found {
+                row: Some(1500),
+                wrapped: false,
+                field: "Description",
+                ..
+            }
+        ),
+        "{n:?}"
+    );
+    e.find("event 1500", Some(1600), true);
+    let n = wait_for(&rx, |n| matches!(n, Notice::Found { .. }));
+    assert!(
+        matches!(
+            n,
+            Notice::Found {
+                row: Some(1500),
+                wrapped: true,
+                ..
+            }
+        ),
+        "{n:?}"
+    );
+    e.find("no such text", Some(5), false);
+    let n = wait_for(&rx, |n| matches!(n, Notice::Found { .. }));
+    assert!(matches!(n, Notice::Found { row: None, .. }));
+}
+
+#[test]
+fn copy_builds_text_and_xml() {
+    let (e, rx) = engine(FakeBackend::new(10));
+    e.open(LogId::Channel("Application".into()));
+    wait_for(&rx, |n| matches!(n, Notice::PageReady { .. }));
+    e.copy(3, false);
+    let n = wait_for(&rx, |n| matches!(n, Notice::Copied { .. }));
+    let Notice::Copied { text: Ok(t), .. } = n else {
+        panic!("{n:?}")
+    };
+    assert!(
+        t.starts_with("Log Name:      Application\r\nSource:        Provider3"),
+        "{t}"
+    );
+    assert!(t.contains("Description:\r\nEvent 3\r\nEvent Xml:"), "{t}");
+    e.copy(3, true);
+    let n = wait_for(&rx, |n| matches!(n, Notice::Copied { .. }));
+    assert!(matches!(n, Notice::Copied { text: Ok(x), .. } if x.contains("<EventRecordID>")));
+}
+
+#[test]
+fn saves_filtered_events_as_csv_and_evtx_query() {
+    let (e, rx) = engine(FakeBackend::new(1_000));
+    e.open(LogId::Channel("Application".into()));
+    wait_index(&rx);
+    e.set_view(ViewSpec {
+        filter: ViewFilter::Fields(Filter {
+            event_ids: "5".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    view_ready(&rx);
+    let dir = std::env::temp_dir().join(format!("evcore-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("out.csv").to_string_lossy().to_string();
+    e.export(csv.clone(), ExportFormat::Csv, true);
+    let n = wait_for(&rx, |n| matches!(n, Notice::ExportDone { .. }));
+    assert!(matches!(n, Notice::ExportDone { result: Ok(_) }), "{n:?}");
+    let text = std::fs::read_to_string(&csv).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "header + one event: {text}");
+    assert!(
+        lines[1].starts_with("Information,") || lines[1].contains(",Provider5,5,Task 2,Event 5"),
+        "{text}"
+    );
+    let evtx = dir.join("out.evtx").to_string_lossy().to_string();
+    e.export(evtx.clone(), ExportFormat::Evtx, true);
+    wait_for(&rx, |n| matches!(n, Notice::ExportDone { .. }));
+    let query = std::fs::read_to_string(&evtx).unwrap();
+    assert!(
+        query.contains("<Select Path=\"Application\">*[System[(EventID=5)]]</Select>"),
+        "{query}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn large_logs_are_indexed_in_parallel_and_in_order() {
+    let (e, rx) = engine(FakeBackend::new(180_001));
+    e.open(LogId::Channel("Big".into()));
+    let n = wait_for(&rx, |n| matches!(n, Notice::IndexReady { .. }));
+    assert!(
+        matches!(n, Notice::IndexReady { len: 180_001, .. }),
+        "{n:?}"
+    );
+    for i in [0u64, 1, 60_000, 60_001, 119_999, 120_000, 180_000] {
+        assert_eq!(e.with_row(i, |r| r.clone()), Some(fake_row(i)), "row {i}");
+    }
 }

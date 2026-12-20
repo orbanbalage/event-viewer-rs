@@ -71,3 +71,105 @@ fn modern_lists_logs() {
         .expect("services");
     assert!(!services.children.is_empty());
 }
+
+#[test]
+fn modern_rows_carry_process_and_channel() {
+    let log = ModernBackend::new()
+        .open(&LogId::Channel("System".into()))
+        .expect("open");
+    let page = log.read_page(0, 50).expect("page");
+    assert!(
+        page.iter()
+            .all(|r| r.channel.eq_ignore_ascii_case("System"))
+    );
+    assert!(page.iter().any(|r| r.process_id != 0));
+    let f = log.format(&page[0]).expect("format");
+    eprintln!("opcode={:?} keywords={:?}", f.opcode, f.keywords);
+}
+
+#[test]
+fn xml_filter_finds_the_same_events_as_the_index() {
+    let backend = ModernBackend::new();
+    let log = backend
+        .open(&LogId::Channel("System".into()))
+        .expect("open");
+    let mut ix = evcore::index::Index::default();
+    let mut pos = 0;
+    loop {
+        let page = log.read_page(pos, 1024).expect("page");
+        ix.push(&page);
+        pos += page.len() as u64;
+        if page.len() < 1024 {
+            break;
+        }
+    }
+    let id = ix.entries[0].event_id;
+    let query = format!("*[System[(EventID={id})]]");
+    let records = log.matching_records(&query).expect("query");
+    let expected = ix.entries.iter().filter(|e| e.event_id == id).count();
+    assert_eq!(records.len(), expected, "event {id}");
+    assert!(records.iter().all(|r| ix.entry_of_record(*r).is_some()));
+}
+
+#[test]
+fn saves_filtered_events_as_evtx_and_reopens_them() {
+    let backend = ModernBackend::new();
+    let log = backend
+        .open(&LogId::Channel("System".into()))
+        .expect("open");
+    let first = log.read_page(0, 1).expect("page")[0].clone();
+    let target = std::env::temp_dir().join(format!("evcore-{}.evtx", std::process::id()));
+    let target = target.to_string_lossy().to_string();
+    let query = format!("*[System[(EventID={})]]", first.event_id);
+    log.export_evtx(Some(&query), &target).expect("export");
+    let saved = backend
+        .open(&LogId::File(target.clone()))
+        .expect("open saved");
+    let count = saved.count().expect("count");
+    assert!(count >= 1);
+    let page = saved.read_page(0, 256).expect("page");
+    assert!(page.iter().all(|r| r.event_id == first.event_id));
+    let _ = std::fs::remove_file(&target);
+}
+
+#[test]
+fn custom_view_query_spans_logs_and_finds_events_again() {
+    let backend = ModernBackend::new();
+    let xml = evcore::filter::query_list(&["System".into(), "Application".into()], "*", None);
+    let log = backend
+        .open(&LogId::Query {
+            name: "Test view".into(),
+            xml,
+        })
+        .expect("open");
+    assert!(!log.seekable());
+    let page = log.read_page(0, 512).expect("page");
+    assert!(!page.is_empty());
+    let channels: std::collections::HashSet<_> = page.iter().map(|r| r.channel.clone()).collect();
+    eprintln!("channels in first 512: {channels:?}");
+    // Formatting re-finds the event by channel and record ID.
+    let row = page.last().unwrap();
+    let xml = log.details_xml(row).expect("details");
+    assert!(
+        xml.contains(&format!("<EventRecordID>{}</EventRecordID>", row.record_id)),
+        "{xml}"
+    );
+}
+
+#[test]
+fn reads_log_properties() {
+    let p = evcore::modern::log_properties("Application").expect("properties");
+    eprintln!("{p:?}");
+    assert!(
+        p.file_path
+            .to_ascii_lowercase()
+            .ends_with("application.evtx")
+    );
+    assert!(p.max_size > 0);
+    assert!(p.enabled);
+    assert!(
+        evcore::modern::admin_channels()
+            .iter()
+            .any(|c| c == "System")
+    );
+}

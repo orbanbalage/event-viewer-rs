@@ -1,29 +1,51 @@
 //! The Win32 front end. All window code runs on the UI thread; it only reads the engine's caches.
 
+use crate::dialog::{self, WM_APP_REFRESH};
+use crate::dialogs::{self, FilterInput, FilterResult, LogPropsResult, PropertiesSource};
+use crate::settings::{Settings, builtin_views_dir, views_dir};
 use crate::timefmt::local_date_time;
 use evcore::classic::{
     ClassicBackend, ClassicViewer, classic_viewer_status, launch_classic_viewer,
 };
-use evcore::modern::ModernBackend;
-use evcore::{Backend, Engine, LogId, LogNode, Notice, RowData};
+use evcore::customview::{CustomView, administrative_events, new_file_name};
+use evcore::eventxml;
+use evcore::filter::query_list;
+use evcore::modern::{LogProperties, ModernBackend};
+use evcore::{
+    Backend, Column, Engine, ExportFormat, LogId, LogNode, Notice, RowData, Sort, ViewFilter,
+    ViewSpec,
+};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, CreateFontIndirectW, HBRUSH, HFONT, InvalidateRect, ScreenToClient,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_F5};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, ReleaseCapture, SetCapture, VK_C, VK_ESCAPE, VK_F, VK_F3, VK_F5, VK_O,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
 
 const WM_APP_NOTICE: u32 = WM_APP + 1;
+/// Results from the app's own background threads (log properties, clearing, ...).
+const WM_APP_UI: u32 = WM_APP + 2;
 
 /// `--smoke-test`: open the default log, wait for rows to appear, close, and exit 0 (or 2 if no rows appeared).
 /// CI runs this to catch crashes at launch and at exit.
@@ -37,7 +59,7 @@ const NEW_EVENTS_INTERVAL_MS: u32 = 5_000;
 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 static TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Command line: `[--log NAME] [--timing] [--smoke-test]`.
+/// Command line: `[--log NAME] [--file PATH] [--timing] [--smoke-test]`.
 fn arg_value(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
     args.iter()
@@ -72,17 +94,54 @@ const IDM_EXIT: u16 = 1001;
 const IDM_REFRESH: u16 = 1002;
 const IDM_CLASSIC_VIEWER: u16 = 1003;
 const IDM_USE_CLASSIC: u16 = 1004;
-const IDM_SHOW_XML: u16 = 1005;
 const IDM_ELEVATE: u16 = 1006;
 const IDM_ABOUT: u16 = 1007;
+const IDM_OPEN_SAVED: u16 = 1010;
+const IDM_SAVE_ALL: u16 = 1011;
+const IDM_SAVE_FILTERED: u16 = 1012;
+const IDM_IMPORT_VIEW: u16 = 1013;
+const IDM_FILTER: u16 = 1020;
+const IDM_CLEAR_FILTER: u16 = 1021;
+const IDM_FIND: u16 = 1022;
+const IDM_FIND_NEXT: u16 = 1023;
+const IDM_STOP: u16 = 1024;
+const IDM_PROPERTIES: u16 = 1025;
+const IDM_COPY: u16 = 1026;
+const IDM_COPY_XML: u16 = 1027;
+const IDM_CREATE_VIEW: u16 = 1030;
+const IDM_EDIT_VIEW: u16 = 1031;
+const IDM_DELETE_VIEW: u16 = 1032;
+const IDM_EXPORT_VIEW: u16 = 1033;
+const IDM_CLEAR_LOG: u16 = 1040;
+const IDM_LOG_PROPERTIES: u16 = 1041;
+const IDM_COLUMNS: u16 = 1050;
+const IDM_ALL_LOGS: u16 = 1051;
+const IDM_DETAIL_GENERAL: u16 = 1052;
+const IDM_DETAIL_FRIENDLY: u16 = 1053;
+const IDM_DETAIL_XML: u16 = 1054;
 
-const COLUMNS: &[(&str, i32)] = &[
-    ("Level", 110),
-    ("Date and Time", 170),
-    ("Source", 220),
-    ("Event ID", 80),
-    ("Task Category", 160),
-];
+/// What a tree item opens.
+#[derive(Clone, Debug, PartialEq)]
+enum Target {
+    Log(LogId),
+    /// A custom view, by index into `App::views`.
+    View(usize),
+    AdminEvents,
+}
+
+/// A custom view and the file it lives in.
+struct ViewFile {
+    path: PathBuf,
+    view: CustomView,
+}
+
+/// Results from the app's own background threads.
+enum UiEvent {
+    LogProperties(Result<LogProperties, evcore::Error>),
+    /// A log management step finished: (dialog title, result text). Reopens the log on success.
+    Done(&'static str, Result<String, evcore::Error>),
+    AdminChannels(Vec<String>),
+}
 
 /// UI state. Accessed through shared borrows only, so window procedures may re-enter safely
 /// (common controls send notifications synchronously from inside our own `SendMessage` calls).
@@ -95,21 +154,39 @@ struct App {
     menu: HMENU,
     engine: Engine,
     queue: Arc<Mutex<VecDeque<Notice>>>,
-    /// Tree item lParam -> log.
-    logs: RefCell<Vec<LogId>>,
+    ui_queue: Arc<Mutex<VecDeque<UiEvent>>>,
+    /// Tree item lParam - 1 -> what it opens.
+    targets: RefCell<Vec<Target>>,
     current: RefCell<Option<LogId>>,
+    current_target: RefCell<Option<Target>>,
     generation: Cell<u64>,
+    backend_name: Cell<&'static str>,
+    /// Selected event, by position.
     selected: Cell<Option<u64>>,
     use_classic: Cell<bool>,
-    show_xml: Cell<bool>,
+    settings: RefCell<Settings>,
+    /// Columns as inserted in the list (subitem i shows `columns[i]`).
+    columns: RefCell<Vec<Column>>,
+    spec: RefCell<ViewSpec>,
     /// Scratch buffer for `LVN_GETDISPINFO` text.
     cell_text: RefCell<Vec<u16>>,
     /// The log opened at launch; selected in the tree once the tree arrives.
-    startup: RefCell<String>,
-    /// Event count of the open log, once known. Sorting needs it to map list rows to log positions.
-    count: Cell<Option<u64>>,
-    /// Date column sorted oldest first (the default, like the built-in viewer, is newest first).
-    oldest_first: Cell<bool>,
+    startup: RefCell<Option<Target>>,
+    /// What to select after the tree is rebuilt.
+    select_after: RefCell<Option<Target>>,
+    /// The log tree as the engine listed it.
+    tree_data: RefCell<Option<LogNode>>,
+    views: RefCell<Vec<ViewFile>>,
+    admin_channels: RefCell<Option<Vec<String>>>,
+    pending_admin: Cell<bool>,
+    /// XML of the last event whose details were loaded: (position, xml or error).
+    details: RefCell<Option<(u64, Result<String, String>)>>,
+    details_requested: Cell<Option<u64>>,
+    /// Last Find text and direction.
+    find: RefCell<(String, bool)>,
+    searching: Cell<bool>,
+    props_open: Cell<bool>,
+    scale: i32,
     /// Pane sizes as fractions of the window: tree width, and list height within the right side.
     tree_frac: Cell<f64>,
     list_frac: Cell<f64>,
@@ -139,8 +216,8 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn backends(use_classic: bool) -> Vec<Arc<dyn Backend>> {
-    let modern: Arc<dyn Backend> = Arc::new(ModernBackend::new());
+fn backends(use_classic: bool, all_logs: bool) -> Vec<Arc<dyn Backend>> {
+    let modern: Arc<dyn Backend> = Arc::new(ModernBackend::with_all_logs(all_logs));
     if use_classic {
         vec![Arc::new(ClassicBackend::new()), modern]
     } else {
@@ -155,7 +232,10 @@ pub fn run() {
         std::env::args().any(|a| a == "--timing"),
         std::sync::atomic::Ordering::SeqCst,
     );
-    let startup_log = arg_value("--log").unwrap_or_else(|| "Application".into());
+    let startup = match arg_value("--file") {
+        Some(f) => LogId::File(f),
+        None => LogId::Channel(arg_value("--log").unwrap_or_else(|| "Application".into())),
+    };
     let smoke = std::env::args().any(|a| a == "--smoke-test");
     SMOKE_TEST.store(smoke, std::sync::atomic::Ordering::SeqCst);
     // SAFETY: Win32 setup and message loop on the UI thread. Every struct passed by pointer is a local that
@@ -165,7 +245,11 @@ pub fn run() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES,
+            dwICC: ICC_LISTVIEW_CLASSES
+                | ICC_TREEVIEW_CLASSES
+                | ICC_BAR_CLASSES
+                | ICC_DATE_CLASSES
+                | ICC_STANDARD_CLASSES,
         };
         let _ = InitCommonControlsEx(&icc);
 
@@ -208,18 +292,57 @@ pub fn run() {
         if smoke {
             SetTimer(Some(hwnd), SMOKE_TIMER, 15_000, None);
         }
-        let accel = CreateAcceleratorTableW(&[ACCEL {
-            fVirt: FVIRTKEY,
-            key: VK_F5.0,
-            cmd: IDM_REFRESH,
-        }])
+        let ctrl = FVIRTKEY | FCONTROL;
+        let accel = CreateAcceleratorTableW(&[
+            ACCEL {
+                fVirt: FVIRTKEY,
+                key: VK_F5.0,
+                cmd: IDM_REFRESH,
+            },
+            ACCEL {
+                fVirt: ctrl,
+                key: VK_F.0,
+                cmd: IDM_FIND,
+            },
+            ACCEL {
+                fVirt: FVIRTKEY,
+                key: VK_F3.0,
+                cmd: IDM_FIND_NEXT,
+            },
+            ACCEL {
+                fVirt: ctrl,
+                key: VK_C.0,
+                cmd: IDM_COPY,
+            },
+            ACCEL {
+                fVirt: ctrl | FSHIFT,
+                key: VK_C.0,
+                cmd: IDM_COPY_XML,
+            },
+            ACCEL {
+                fVirt: ctrl,
+                key: VK_O.0,
+                cmd: IDM_OPEN_SAVED,
+            },
+            ACCEL {
+                fVirt: FVIRTKEY,
+                key: VK_ESCAPE.0,
+                cmd: IDM_STOP,
+            },
+        ])
         .ok();
 
         with_app(|a| {
-            *a.startup.borrow_mut() = startup_log.clone();
+            let target = Target::Log(startup.clone());
+            *a.startup.borrow_mut() = Some(target.clone());
+            if let LogId::File(f) = &startup {
+                remember_saved_log(a, f);
+            }
             a.engine.enumerate();
+            load_views(a);
+            start_admin_channels(a);
             // Open the first log straight away, in parallel with listing logs (which can take a second or two).
-            open_log(a, LogId::Channel(startup_log.clone()));
+            open_target(a, target);
         });
 
         let mut msg = MSG::default();
@@ -245,39 +368,64 @@ pub fn run() {
 unsafe fn build_menu() -> HMENU {
     // SAFETY: the menus are created here and only handed back to user32; every string is a static `w!` literal.
     unsafe {
+        let item = |menu: HMENU, id: u16, text: PCWSTR| {
+            let _ = AppendMenuW(menu, MF_STRING, id as usize, text);
+        };
+        let sep = |menu: HMENU| {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        };
         let bar = CreateMenu().expect("menu");
         let file = CreatePopupMenu().expect("menu");
-        let _ = AppendMenuW(
-            file,
-            MF_STRING,
-            IDM_ELEVATE as usize,
-            w!("Restart as &administrator"),
-        );
-        let _ = AppendMenuW(file, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(file, MF_STRING, IDM_EXIT as usize, w!("E&xit"));
+        item(file, IDM_OPEN_SAVED, w!("&Open Saved Log...\tCtrl+O"));
+        item(file, IDM_SAVE_ALL, w!("&Save All Events As..."));
+        item(file, IDM_SAVE_FILTERED, w!("Save &Filtered Events As..."));
+        sep(file);
+        item(file, IDM_IMPORT_VIEW, w!("&Import Custom View..."));
+        sep(file);
+        item(file, IDM_ELEVATE, w!("Restart as &administrator"));
+        sep(file);
+        item(file, IDM_EXIT, w!("E&xit"));
         let action = CreatePopupMenu().expect("menu");
-        let _ = AppendMenuW(action, MF_STRING, IDM_REFRESH as usize, w!("&Refresh\tF5"));
-        let _ = AppendMenuW(
+        item(action, IDM_REFRESH, w!("&Refresh\tF5"));
+        sep(action);
+        item(action, IDM_FILTER, w!("&Filter Current Log..."));
+        item(action, IDM_CLEAR_FILTER, w!("C&lear Filter"));
+        item(action, IDM_FIND, w!("F&ind...\tCtrl+F"));
+        item(action, IDM_FIND_NEXT, w!("Find &Next\tF3"));
+        item(action, IDM_STOP, w!("S&top Search or Save\tEsc"));
+        sep(action);
+        item(action, IDM_PROPERTIES, w!("&Event Properties\tEnter"));
+        item(action, IDM_COPY, w!("&Copy Details as Text\tCtrl+C"));
+        item(action, IDM_COPY_XML, w!("Copy as &XML\tCtrl+Shift+C"));
+        sep(action);
+        item(action, IDM_CREATE_VIEW, w!("Create Custom &View..."));
+        item(action, IDM_EDIT_VIEW, w!("E&dit Custom View..."));
+        item(action, IDM_DELETE_VIEW, w!("Delete Custom View"));
+        item(action, IDM_EXPORT_VIEW, w!("Export Custom View..."));
+        sep(action);
+        item(action, IDM_CLEAR_LOG, w!("Clear L&og..."));
+        item(action, IDM_LOG_PROPERTIES, w!("Log &Properties"));
+        sep(action);
+        item(
             action,
-            MF_STRING,
-            IDM_CLASSIC_VIEWER as usize,
-            w!("Open in &Classic Event Viewer"),
+            IDM_CLASSIC_VIEWER,
+            w!("Open in Cl&assic Event Viewer"),
         );
         let view = CreatePopupMenu().expect("menu");
-        let _ = AppendMenuW(
+        item(view, IDM_COLUMNS, w!("Add/Remove &Columns..."));
+        item(view, IDM_ALL_LOGS, w!("Show &Analytic and Debug Logs"));
+        sep(view);
+        item(view, IDM_DETAIL_GENERAL, w!("Detail pane: &General"));
+        item(view, IDM_DETAIL_FRIENDLY, w!("Detail pane: &Friendly View"));
+        item(view, IDM_DETAIL_XML, w!("Detail pane: &XML View"));
+        sep(view);
+        item(
             view,
-            MF_STRING,
-            IDM_SHOW_XML as usize,
-            w!("Show event &XML in the detail pane"),
-        );
-        let _ = AppendMenuW(
-            view,
-            MF_STRING,
-            IDM_USE_CLASSIC as usize,
+            IDM_USE_CLASSIC,
             w!("Use the c&lassic reader for classic logs"),
         );
         let help = CreatePopupMenu().expect("menu");
-        let _ = AppendMenuW(help, MF_STRING, IDM_ABOUT as usize, w!("&About"));
+        item(help, IDM_ABOUT, w!("&About"));
         let _ = AppendMenuW(bar, MF_POPUP, file.0 as usize, w!("&File"));
         let _ = AppendMenuW(bar, MF_POPUP, action.0 as usize, w!("&Action"));
         let _ = AppendMenuW(bar, MF_POPUP, view.0 as usize, w!("&View"));
@@ -306,9 +454,9 @@ unsafe fn ui_font() -> Option<HFONT> {
 }
 
 unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
-    // SAFETY: `hwnd` and `instance` are live (created by `run`). Every pointer sent in an LPARAM (column text,
-    // LVCOLUMNW, status parts) points to a local that outlives the synchronous SendMessageW. The engine callback
-    // only calls PostMessageW, which may be called from any thread and fails harmlessly on a destroyed window.
+    // SAFETY: `hwnd` and `instance` are live (created by `run`). Every pointer sent in an LPARAM (status parts)
+    // points to a local that outlives the synchronous SendMessageW. The engine callback only calls PostMessageW,
+    // which may be called from any thread and fails harmlessly on a destroyed window.
     unsafe {
         let child = |class: PCWSTR, style: u32, ex: u32, id: usize| {
             CreateWindowExW(
@@ -358,7 +506,7 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
             }
         }
 
-        let ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
+        let ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP;
         SendMessageW(
             list,
             LVM_SETEXTENDEDLISTVIEWSTYLE,
@@ -366,22 +514,7 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
             Some(LPARAM(ex as isize)),
         );
         let scale = GetDpiForWindow(hwnd).max(96) as i32;
-        for (i, (name, width)) in COLUMNS.iter().enumerate() {
-            let mut text = wide(name);
-            let col = LVCOLUMNW {
-                mask: LVCF_TEXT | LVCF_WIDTH,
-                cx: width * scale / 96,
-                pszText: PWSTR(text.as_mut_ptr()),
-                ..Default::default()
-            };
-            SendMessageW(
-                list,
-                LVM_INSERTCOLUMNW,
-                Some(WPARAM(i)),
-                Some(LPARAM(std::ptr::from_ref(&col) as isize)),
-            );
-        }
-        let parts = [200 * scale / 96, 360 * scale / 96, -1];
+        let parts = [200 * scale / 96, 420 * scale / 96, -1];
         SendMessageW(
             status,
             SB_SETPARTS,
@@ -392,7 +525,8 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
         let queue: Arc<Mutex<VecDeque<Notice>>> = Arc::default();
         let q = queue.clone();
         let target = hwnd.0 as isize;
-        let engine = Engine::new(backends(false), move |notice| {
+        let settings = Settings::load();
+        let engine = Engine::new(backends(false, settings.all_logs), move |notice| {
             let mut q = q.lock().unwrap_or_else(|e| e.into_inner());
             let was_empty = q.is_empty();
             q.push_back(notice);
@@ -406,6 +540,7 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
                 );
             }
         });
+        engine.set_time_format(Arc::new(local_date_time));
 
         let app = App {
             hwnd,
@@ -416,16 +551,30 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
             menu,
             engine,
             queue,
-            logs: RefCell::default(),
+            ui_queue: Arc::default(),
+            targets: RefCell::default(),
             current: RefCell::default(),
+            current_target: RefCell::default(),
             generation: Cell::new(0),
+            backend_name: Cell::new(""),
             selected: Cell::new(None),
             use_classic: Cell::new(false),
-            show_xml: Cell::new(false),
+            columns: RefCell::new(Vec::new()),
+            settings: RefCell::new(settings),
+            spec: RefCell::default(),
             cell_text: RefCell::new(Vec::with_capacity(512)),
             startup: RefCell::default(),
-            count: Cell::new(None),
-            oldest_first: Cell::new(false),
+            select_after: RefCell::default(),
+            tree_data: RefCell::default(),
+            views: RefCell::default(),
+            admin_channels: RefCell::default(),
+            pending_admin: Cell::new(false),
+            details: RefCell::default(),
+            details_requested: Cell::new(None),
+            find: RefCell::new((String::new(), true)),
+            searching: Cell::new(false),
+            props_open: Cell::new(false),
+            scale,
             tree_frac: Cell::new(0.22),
             list_frac: Cell::new(0.6),
             split_x: Cell::new(0),
@@ -436,7 +585,10 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
         APP.with(|a| {
             let _ = a.set(app);
         });
-        with_app(update_sort_arrow);
+        with_app(|a| {
+            rebuild_columns(a);
+            update_menu_checks(a);
+        });
         SetTimer(Some(hwnd), NEW_EVENTS_TIMER, NEW_EVENTS_INTERVAL_MS, None);
         layout(hwnd);
     }
@@ -527,118 +679,134 @@ fn redraw_items(a: &App, first: u64, last: u64) {
     }
 }
 
-/// Whether list rows are shown oldest first. Only for logs with a known count (streamed logs stay newest first).
-fn reversed(a: &App) -> Option<u64> {
-    a.count.get().filter(|_| a.oldest_first.get())
+fn send(h: HWND, msg: u32, w: usize, l: isize) -> isize {
+    // SAFETY: callers pass only integer arguments, or pointers to locals that outlive this synchronous call.
+    unsafe { SendMessageW(h, msg, Some(WPARAM(w)), Some(LPARAM(l))).0 }
 }
 
-/// Maps a list row to a log position (0 = newest) and back; the mapping is its own inverse.
-fn flip(a: &App, index: u64) -> u64 {
-    match reversed(a) {
-        Some(count) => count.saturating_sub(1).saturating_sub(index),
-        None => index,
+// ---------------------------------------------------------------------------------------------------------------
+// Columns and sorting
+
+/// Recreates the list's columns from the settings.
+fn rebuild_columns(a: &App) {
+    while send(a.list, LVM_DELETECOLUMN, 0, 0) != 0 {}
+    let cols = a.settings.borrow().columns.clone();
+    for (i, c) in cols.iter().enumerate() {
+        let mut text = wide(c.title());
+        let width = a.settings.borrow().width(*c) * a.scale / 96;
+        let col = LVCOLUMNW {
+            mask: LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM,
+            cx: width,
+            pszText: PWSTR(text.as_mut_ptr()),
+            iSubItem: i as i32,
+            ..Default::default()
+        };
+        send(
+            a.list,
+            LVM_INSERTCOLUMNW,
+            i,
+            std::ptr::from_ref(&col) as isize,
+        );
+    }
+    *a.columns.borrow_mut() = cols;
+    update_sort_arrows(a);
+    // SAFETY: the list view is live.
+    unsafe {
+        let _ = InvalidateRect(Some(a.list), None, true);
     }
 }
 
-/// Maps a range of log positions to the range of list rows that show them.
-fn flip_range(a: &App, first: u64, last: u64) -> (u64, u64) {
-    let (x, y) = (flip(a, first), flip(a, last));
-    (x.min(y), x.max(y))
+/// Saves column widths and the order the user dragged them into.
+fn remember_columns(a: &App) {
+    let cols = a.columns.borrow().clone();
+    if cols.is_empty() {
+        return;
+    }
+    let mut order = vec![0i32; cols.len()];
+    send(
+        a.list,
+        LVM_GETCOLUMNORDERARRAY,
+        cols.len(),
+        order.as_mut_ptr() as isize,
+    );
+    let mut s = a.settings.borrow_mut();
+    for (i, c) in cols.iter().enumerate() {
+        let w = send(a.list, LVM_GETCOLUMNWIDTH, i, 0) as i32;
+        if w > 0 {
+            s.widths.insert(c.key(), w * 96 / a.scale);
+        }
+    }
+    let ordered: Vec<Column> = order
+        .iter()
+        .filter_map(|&i| cols.get(i as usize).copied())
+        .collect();
+    if ordered.len() == cols.len() {
+        s.columns = ordered;
+    }
 }
 
-fn update_sort_arrow(a: &App) {
-    // SAFETY: `item` outlives both synchronous SendMessageW calls, which only read or write it during the call.
-    unsafe {
-        let header = HWND(SendMessageW(a.list, LVM_GETHEADER, None, None).0 as *mut _);
+fn update_sort_arrows(a: &App) {
+    let header = HWND(send(a.list, LVM_GETHEADER, 0, 0) as *mut _);
+    let sort = a.spec.borrow().sort;
+    for (i, c) in a.columns.borrow().iter().enumerate() {
         let mut item = HDITEMW {
             mask: HDI_FORMAT,
             ..Default::default()
         };
-        if SendMessageW(
+        if send(
             header,
             HDM_GETITEMW,
-            Some(WPARAM(1)),
-            Some(LPARAM(std::ptr::from_mut(&mut item) as isize)),
-        )
-        .0 == 0
+            i,
+            std::ptr::from_mut(&mut item) as isize,
+        ) == 0
         {
-            return;
+            continue;
         }
-        let arrow = if a.oldest_first.get() {
-            HDF_SORTUP
-        } else {
-            HDF_SORTDOWN
-        };
-        item.fmt =
-            HEADER_CONTROL_FORMAT_FLAGS((item.fmt.0 & !(HDF_SORTUP.0 | HDF_SORTDOWN.0)) | arrow.0);
-        SendMessageW(
-            header,
-            HDM_SETITEMW,
-            Some(WPARAM(1)),
-            Some(LPARAM(std::ptr::from_ref(&item) as isize)),
-        );
+        let mut fmt = item.fmt.0 & !(HDF_SORTUP.0 | HDF_SORTDOWN.0);
+        if *c == sort.column {
+            fmt |= if sort.ascending {
+                HDF_SORTUP.0
+            } else {
+                HDF_SORTDOWN.0
+            };
+        }
+        item.fmt = HEADER_CONTROL_FORMAT_FLAGS(fmt);
+        send(header, HDM_SETITEMW, i, std::ptr::from_ref(&item) as isize);
     }
 }
 
-fn on_column_click(a: &App, column: i32) {
-    if column != 1 {
-        set_status(
-            a,
-            2,
-            "Sorting by this column is not supported yet. Click Date and Time to reverse the order.",
-        );
+fn on_column_click(a: &App, subitem: i32) {
+    let Some(column) = a.columns.borrow().get(subitem as usize).copied() else {
         return;
-    }
-    if a.count.get().is_none() {
-        set_status(
-            a,
-            2,
-            "This log is still loading, so it can only be shown newest first.",
-        );
-        return;
-    }
-    a.oldest_first.set(!a.oldest_first.get());
-    update_sort_arrow(a);
-    // Keep the same event selected, at its new row.
-    let selected = a.selected.get();
-    // SAFETY: the list view is live, and `item` outlives the synchronous SendMessageW.
-    unsafe {
-        let _ = InvalidateRect(Some(a.list), None, true);
-        if let Some(pos) = selected {
-            let row = flip(a, pos) as usize;
-            SendMessageW(
-                a.list,
-                LVM_ENSUREVISIBLE,
-                Some(WPARAM(row)),
-                Some(LPARAM(0)),
-            );
-            let item = LVITEMW {
-                stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
-                state: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
-                ..Default::default()
-            };
-            SendMessageW(
-                a.list,
-                LVM_SETITEMSTATE,
-                Some(WPARAM(row)),
-                Some(LPARAM(std::ptr::from_ref(&item) as isize)),
-            );
-        } else {
-            SendMessageW(a.list, LVM_ENSUREVISIBLE, Some(WPARAM(0)), Some(LPARAM(0)));
+    };
+    let mut spec = a.spec.borrow().clone();
+    spec.sort = if spec.sort.column == column {
+        Sort {
+            column,
+            ascending: !spec.sort.ascending,
         }
-    }
+    } else {
+        Sort {
+            column,
+            // Dates start newest first, everything else A to Z.
+            ascending: column != Column::DateTime,
+        }
+    };
+    set_spec(a, spec);
 }
+
+/// Applies a new filter and sort; the list updates when the engine reports `ViewReady`.
+fn set_spec(a: &App, spec: ViewSpec) {
+    *a.spec.borrow_mut() = spec.clone();
+    update_sort_arrows(a);
+    a.engine.set_view(spec);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Status bar and list helpers
 
 fn count_label(count: u64, complete: bool) -> String {
-    let n = count.to_string();
-    // Thousands separators, like the built-in viewer.
-    let mut s = String::new();
-    for (i, c) in n.chars().enumerate() {
-        if i > 0 && (n.len() - i).is_multiple_of(3) {
-            s.push(',');
-        }
-        s.push(c);
-    }
+    let s = thousands(count);
     if complete {
         format!("{s} events")
     } else {
@@ -646,44 +814,190 @@ fn count_label(count: u64, complete: bool) -> String {
     }
 }
 
+fn thousands(n: u64) -> String {
+    let n = n.to_string();
+    let mut s = String::new();
+    for (i, c) in n.chars().enumerate() {
+        if i > 0 && (n.len() - i).is_multiple_of(3) {
+            s.push(',');
+        }
+        s.push(c);
+    }
+    s
+}
+
+fn update_count(a: &App) {
+    let (count, complete) = a.engine.count();
+    let rows = a.engine.rows();
+    let text = if a.spec.borrow().filter.is_none() {
+        count_label(rows.max(count), complete)
+    } else {
+        format!(
+            "Filtered: {} of {} events",
+            thousands(rows),
+            thousands(count)
+        )
+    };
+    set_status(a, 0, &text);
+}
+
+fn log_name(a: &App) -> String {
+    a.current
+        .borrow()
+        .as_ref()
+        .map(|l| l.to_string())
+        .unwrap_or_default()
+}
+
+fn select_row(a: &App, row: u64) {
+    let item = LVITEMW {
+        stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+        state: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+        ..Default::default()
+    };
+    send(a.list, LVM_ENSUREVISIBLE, row as usize, 0);
+    send(
+        a.list,
+        LVM_SETITEMSTATE,
+        row as usize,
+        std::ptr::from_ref(&item) as isize,
+    );
+}
+
+fn invalidate_list(a: &App) {
+    // SAFETY: the list view is live.
+    unsafe {
+        let _ = InvalidateRect(Some(a.list), None, false);
+    }
+}
+
+/// Redraws the rows that show positions `first..=last`.
+fn redraw_positions(a: &App, first: u64, last: u64) {
+    match a.engine.rows_for_positions(first, last) {
+        Some((r0, r1)) => redraw_items(a, r0, r1),
+        None => invalidate_list(a),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Opening logs
+
 fn open_log(a: &App, log: LogId) {
     let generation = a.engine.open(log.clone());
     a.generation.set(generation);
     a.selected.set(None);
-    a.count.set(None);
+    *a.details.borrow_mut() = None;
+    a.details_requested.set(None);
+    a.searching.set(false);
+    a.spec.borrow_mut().filter = ViewFilter::None;
     *a.current.borrow_mut() = Some(log.clone());
     set_item_count(a, 0, false);
     set_detail(a, "");
     set_status(a, 0, "");
+    set_status(a, 1, "");
     set_status(a, 2, &format!("Opening {log}…"));
 }
 
-fn reopen(a: &App) {
-    let log = a.current.borrow().clone();
-    if let Some(log) = log {
-        open_log(a, log);
+fn open_target(a: &App, target: Target) {
+    *a.current_target.borrow_mut() = Some(target.clone());
+    a.pending_admin.set(false);
+    match target {
+        Target::Log(log) => open_log(a, log),
+        Target::View(i) => {
+            let log = a.views.borrow().get(i).map(|v| LogId::Query {
+                name: v.view.name.clone(),
+                xml: v.view.query.clone(),
+            });
+            if let Some(log) = log {
+                open_log(a, log);
+            }
+        }
+        Target::AdminEvents => {
+            let channels = a.admin_channels.borrow().clone();
+            match channels {
+                Some(c) => {
+                    let v = administrative_events(&c);
+                    open_log(
+                        a,
+                        LogId::Query {
+                            name: v.name,
+                            xml: v.query,
+                        },
+                    );
+                }
+                None => {
+                    a.pending_admin.set(true);
+                    set_item_count(a, 0, false);
+                    set_status(a, 2, "Listing administrative logs…");
+                }
+            }
+        }
     }
 }
 
+/// Reopens the current log (F5), keeping the filter and sort.
+fn reopen(a: &App) {
+    let target = a.current_target.borrow().clone();
+    let spec = a.spec.borrow().clone();
+    if let Some(t) = target {
+        open_target(a, t);
+        if spec != ViewSpec::default() {
+            set_spec(a, spec);
+        }
+    }
+}
+
+/// The paths a filter on the current log applies to, for its generated XML.
+fn current_paths(a: &App) -> Vec<String> {
+    match a.current.borrow().as_ref() {
+        Some(LogId::Channel(c)) => vec![c.clone()],
+        Some(LogId::File(f)) => vec![format!("file://{f}")],
+        Some(LogId::Query { xml, .. }) => CustomView {
+            name: String::new(),
+            description: String::new(),
+            query: xml.clone(),
+        }
+        .paths(),
+        None => Vec::new(),
+    }
+}
+
+fn current_channel(a: &App) -> Option<String> {
+    match a.current.borrow().as_ref() {
+        Some(LogId::Channel(c)) => Some(c.clone()),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Cells and the detail pane
+
 /// Text for one list cell. Missing data shows a placeholder and is fetched in the background.
-fn cell_text(a: &App, row: u64, column: i32) -> String {
-    let index = flip(a, row);
-    if column == 4 {
-        return match a.engine.formatted(index) {
-            Some(f) => f.task_category.clone(),
-            None => "…".into(),
+fn cell_text(a: &App, row: u64, subitem: i32) -> String {
+    let Some(column) = a.columns.borrow().get(subitem as usize).copied() else {
+        return String::new();
+    };
+    let Some(pos) = a.engine.position(row) else {
+        return String::new();
+    };
+    if column.needs_format() {
+        if column == Column::User && a.engine.with_row(pos, |r| r.user_sid.is_none()) == Some(true)
+        {
+            return "N/A".into();
+        }
+        return match a.engine.formatted(pos) {
+            Some(f) => column.formatted_text(&f).unwrap_or("").to_string(),
+            None => {
+                let _ = a.engine.with_row(pos, |_| ());
+                "…".into()
+            }
         };
     }
+    let log = log_name(a);
     a.engine
-        .with_row(index, |r| match column {
-            0 => r.level.label(),
-            1 => local_date_time(r.time_created),
-            2 => r.provider.clone(),
-            3 => r.event_id.to_string(),
-            _ => String::new(),
-        })
+        .with_row(pos, |r| column.plain_text(r, &log, &local_date_time))
         .unwrap_or_else(|| {
-            if column == 0 {
+            if subitem == 0 {
                 "Loading…".into()
             } else {
                 String::new()
@@ -691,13 +1005,22 @@ fn cell_text(a: &App, row: u64, column: i32) -> String {
         })
 }
 
-fn general_text(a: &App, row: &RowData, message: &str, task: &str, user: &str) -> String {
-    let log = a
-        .current
-        .borrow()
-        .as_ref()
-        .map(|l| l.to_string())
-        .unwrap_or_default();
+fn general_text(a: &App, row: &RowData, f: Option<&evcore::Formatted>) -> String {
+    let log = if row.channel.is_empty() {
+        log_name(a)
+    } else {
+        row.channel.clone()
+    };
+    let (message, task, user, opcode, keywords) = match f {
+        Some(f) => (
+            f.message.as_str(),
+            f.task_category.as_str(),
+            f.user.as_str(),
+            f.opcode.as_str(),
+            f.keywords.as_str(),
+        ),
+        None => ("Loading the description…", "…", "", "…", "…"),
+    };
     format!(
         "{message}\r\n\r\n\
          Log Name:\t{log}\r\n\
@@ -706,49 +1029,77 @@ fn general_text(a: &App, row: &RowData, message: &str, task: &str, user: &str) -
          Event ID:\t\t{}\r\n\
          Task Category:\t{task}\r\n\
          Level:\t\t{}\r\n\
-         Keywords:\t0x{:X}\r\n\
+         Keywords:\t{keywords}\r\n\
          User:\t\t{}\r\n\
          Computer:\t{}\r\n\
+         OpCode:\t\t{opcode}\r\n\
+         Process ID:\t{}\r\n\
+         Thread ID:\t{}\r\n\
          Record ID:\t{}",
         row.provider,
         local_date_time(row.time_created),
         row.event_id,
         row.level.label(),
-        row.keywords,
         if !user.is_empty() {
             user
         } else {
             row.user_sid.as_deref().unwrap_or("N/A")
         },
         row.computer,
+        row.process_id,
+        row.thread_id,
         row.record_id,
     )
 }
 
-/// Shows the selected event in the detail pane, or queues what's missing.
-fn show_selected(a: &App) {
-    let Some(index) = a.selected.get() else {
-        set_detail(a, "");
-        return;
+/// The selected event's text: 0 = General, 1 = Friendly view, 2 = XML. Queues whatever is missing.
+fn event_text(a: &App, mode: u8) -> String {
+    let Some(pos) = a.selected.get() else {
+        return String::new();
     };
-    if a.show_xml.get() {
-        set_detail(a, "Loading…");
-        a.engine.request_details(index);
-        return;
+    if mode == 0 {
+        let row = a.engine.with_row(pos, |r| r.clone());
+        return match row {
+            Some(row) => {
+                let f = a.engine.formatted(pos);
+                general_text(a, &row, f.as_deref())
+            }
+            None => "Loading…".into(),
+        };
     }
-    let row = a.engine.with_row(index, |r| r.clone());
-    match (row, a.engine.formatted(index)) {
-        (Some(row), Some(f)) => set_detail(
-            a,
-            &general_text(a, &row, &f.message, &f.task_category, &f.user),
-        ),
-        (Some(row), None) => set_detail(
-            a,
-            &general_text(a, &row, "Loading the description…", "…", ""),
-        ),
-        (None, _) => set_detail(a, "Loading…"),
+    if let Some((p, xml)) = a.details.borrow().as_ref()
+        && *p == pos
+    {
+        return match xml {
+            Ok(x) if mode == 1 => eventxml::friendly(x),
+            Ok(x) => eventxml::pretty(x),
+            Err(e) => e.clone(),
+        };
+    }
+    if a.details_requested.get() != Some(pos) {
+        a.details_requested.set(Some(pos));
+        a.engine.request_details(pos);
+    }
+    "Loading…".into()
+}
+
+/// Shows the selected event in the detail pane (and the Event Properties window, if open).
+fn show_selected(a: &App) {
+    let mode = a.settings.borrow().detail_mode;
+    set_detail(a, &event_text(a, mode));
+    refresh_properties(a);
+}
+
+fn refresh_properties(a: &App) {
+    if a.props_open.get()
+        && let Some(dlg) = dialog::top()
+    {
+        send(dlg, WM_APP_REFRESH, 0, 0);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Engine notices
 
 fn handle_notices(a: &App) {
     let notices: Vec<Notice> = a
@@ -760,29 +1111,21 @@ fn handle_notices(a: &App) {
     let current = a.generation.get();
     for n in notices {
         match n {
-            Notice::Tree(Ok(tree)) => populate_tree(a, &tree),
+            Notice::Tree(Ok(tree)) => {
+                *a.tree_data.borrow_mut() = Some(tree);
+                populate_tree(a);
+            }
             Notice::Tree(Err(e)) => set_status(a, 2, &format!("Could not list logs: {e}")),
             Notice::Opened {
                 generation,
-                count,
                 backend,
+                ..
             } if generation == current => {
-                let log = a
-                    .current
-                    .borrow()
-                    .as_ref()
-                    .map(|l| l.to_string())
-                    .unwrap_or_default();
+                a.backend_name.set(backend);
                 set_status(a, 1, &format!("Reader: {backend}"));
-                set_status(a, 2, &log);
-                match count {
-                    Some(c) => {
-                        a.count.set(Some(c));
-                        set_item_count(a, c, false);
-                        set_status(a, 0, &count_label(c, true));
-                    }
-                    None => set_status(a, 0, &count_label(0, false)),
-                }
+                set_status(a, 2, &log_name(a));
+                set_item_count(a, a.engine.rows(), false);
+                update_count(a);
             }
             Notice::OpenFailed { generation, error } if generation == current => {
                 set_status(a, 2, &error.message);
@@ -798,16 +1141,9 @@ fn handle_notices(a: &App) {
                 first,
                 len,
             } if generation == current && len > 0 => {
-                let (r0, r1) = flip_range(a, first, first + len as u64 - 1);
-                redraw_items(a, r0, r1);
+                redraw_positions(a, first, first + len as u64 - 1);
                 if first == 0 {
-                    let log = a
-                        .current
-                        .borrow()
-                        .as_ref()
-                        .map(|l| l.to_string())
-                        .unwrap_or_default();
-                    report_first_rows(&log);
+                    report_first_rows(&log_name(a));
                 }
                 if first == 0
                     && SMOKE_TEST.load(std::sync::atomic::Ordering::SeqCst)
@@ -819,20 +1155,7 @@ fn handle_notices(a: &App) {
                         SetTimer(Some(a.hwnd), SMOKE_TIMER, 2_000, None);
                     }
                     // Exercise selection and the detail pane too.
-                    let item = LVITEMW {
-                        stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
-                        state: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
-                        ..Default::default()
-                    };
-                    // SAFETY: the list view is live, and `item` outlives the synchronous SendMessageW.
-                    unsafe {
-                        SendMessageW(
-                            a.list,
-                            LVM_SETITEMSTATE,
-                            Some(WPARAM(0)),
-                            Some(LPARAM(std::ptr::from_ref(&item) as isize)),
-                        );
-                    }
+                    select_row(a, 0);
                 }
                 if a.selected
                     .get()
@@ -846,18 +1169,22 @@ fn handle_notices(a: &App) {
             } if generation == current => {
                 set_status(a, 2, &error.message);
             }
-            Notice::CountChanged {
-                generation,
-                count,
-                complete,
-            } if generation == current => {
-                set_item_count(a, count, true);
-                set_status(a, 0, &count_label(count, complete));
+            Notice::CountChanged { generation, .. } if generation == current => {
+                set_item_count(a, a.engine.rows(), true);
+                update_count(a);
+                if SMOKE_TEST.load(std::sync::atomic::Ordering::SeqCst)
+                    && a.engine.rows() > 0
+                    && !ROWS_SHOWN.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    // SAFETY: `a.hwnd` is the live main window; no pointers are involved.
+                    unsafe {
+                        SetTimer(Some(a.hwnd), SMOKE_TIMER, 2_000, None);
+                    }
+                }
             }
             Notice::Formatted { generation, index } if generation == current => {
-                let row = flip(a, index);
-                redraw_items(a, row, row);
-                if a.selected.get() == Some(index) && !a.show_xml.get() {
+                redraw_positions(a, index, index);
+                if a.selected.get() == Some(index) {
                     show_selected(a);
                 }
             }
@@ -865,14 +1192,14 @@ fn handle_notices(a: &App) {
                 generation,
                 index,
                 xml,
-            } if generation == current && a.selected.get() == Some(index) && a.show_xml.get() => {
-                match xml {
-                    Ok(x) => set_detail(a, &x),
-                    Err(e) => set_detail(a, &e.message),
+            } if generation == current => {
+                *a.details.borrow_mut() = Some((index, xml.map_err(|e| e.message)));
+                if a.selected.get() == Some(index) {
+                    show_selected(a);
                 }
             }
             Notice::NewEvents { generation, count } if generation == current => {
-                let known = a.count.get().unwrap_or(count);
+                let (known, _) = a.engine.count();
                 let new = count.saturating_sub(known);
                 if new > 0 {
                     let what = if new == 1 {
@@ -883,51 +1210,239 @@ fn handle_notices(a: &App) {
                     set_status(a, 2, &format!("{what}. Press F5 to show them."));
                 }
             }
+            Notice::IndexProgress {
+                generation,
+                done,
+                total,
+            } if generation == current => {
+                let progress = match total {
+                    Some(t) if t > 0 => format!("{}%", (done * 100 / t).min(99)),
+                    _ => thousands(done),
+                };
+                set_status(
+                    a,
+                    1,
+                    &format!("Reader: {} · indexing {progress}", a.backend_name.get()),
+                );
+            }
+            Notice::IndexReady {
+                generation,
+                len,
+                capped,
+            } if generation == current => {
+                set_status(
+                    a,
+                    1,
+                    &format!(
+                        "Reader: {} · indexed {}",
+                        a.backend_name.get(),
+                        thousands(len)
+                    ),
+                );
+                if capped {
+                    set_status(
+                        a,
+                        2,
+                        "This log is very large: filters and sorts cover its newest 5,000,000 events.",
+                    );
+                }
+            }
+            Notice::IndexFailed { generation, error } if generation == current => {
+                set_status(
+                    a,
+                    1,
+                    &format!("Reader: {} · no index", a.backend_name.get()),
+                );
+                set_status(
+                    a,
+                    2,
+                    &format!("Filtering and sorting are unavailable: {error}"),
+                );
+            }
+            Notice::ViewReady {
+                generation,
+                len,
+                pending,
+            } if generation == current => {
+                set_item_count(a, len, false);
+                invalidate_list(a);
+                update_count(a);
+                if pending {
+                    set_status(
+                        a,
+                        2,
+                        "Waiting for the index to finish before filtering or sorting…",
+                    );
+                } else {
+                    set_status(a, 2, &log_name(a));
+                    // Keep the same event selected, at its new row.
+                    match a.selected.get().and_then(|p| a.engine.row_of(p)) {
+                        Some(row) => select_row(a, row),
+                        None => {
+                            send(a.list, LVM_ENSUREVISIBLE, 0, 0);
+                        }
+                    }
+                }
+            }
+            Notice::ViewFailed { generation, error } if generation == current => {
+                set_status(a, 2, &error.message);
+                dialogs::warn(a.hwnd, &error.message, "Filter");
+            }
+            Notice::FindProgress {
+                generation,
+                searched,
+            } if generation == current && a.searching.get() => {
+                set_status(
+                    a,
+                    2,
+                    &format!(
+                        "Searching… {} events checked. Esc stops.",
+                        thousands(searched)
+                    ),
+                );
+            }
+            Notice::Found {
+                generation,
+                row,
+                wrapped,
+                field,
+            } if generation == current && a.searching.get() => {
+                a.searching.set(false);
+                match row {
+                    Some(r) => {
+                        select_row(a, r);
+                        let note = if wrapped {
+                            " The search went past the end and started over."
+                        } else {
+                            ""
+                        };
+                        set_status(
+                            a,
+                            2,
+                            &format!("Found in {field}.{note} F3 finds the next one."),
+                        );
+                    }
+                    None => {
+                        let text = a.find.borrow().0.clone();
+                        set_status(a, 2, &format!("No events contain \"{text}\"."));
+                    }
+                }
+            }
+            Notice::Copied { generation, text } if generation == current => match text {
+                Ok(t) => {
+                    if set_clipboard(a.hwnd, &t) {
+                        set_status(a, 2, "Copied to the clipboard.");
+                    } else {
+                        set_status(a, 2, "Could not open the clipboard.");
+                    }
+                }
+                Err(e) => set_status(a, 2, &e.message),
+            },
+            Notice::ExportProgress { done, total } => {
+                let pct = (done * 100).checked_div(total).unwrap_or(0);
+                set_status(a, 2, &format!("Saving… {pct}%. Esc stops."));
+            }
+            Notice::ExportDone { result } => match result {
+                Ok(path) => set_status(a, 2, &format!("Saved to {path}")),
+                Err(e) => {
+                    set_status(a, 2, &e.message);
+                    dialogs::warn(a.hwnd, &e.message, "Save Events");
+                }
+            },
             _ => {} // a reply for a log the user has left
         }
     }
 }
 
-fn populate_tree(a: &App, root: &LogNode) {
-    a.logs.borrow_mut().clear();
-    // SAFETY: integer and handle arguments only, sent to the App's own tree view.
-    unsafe {
-        SendMessageW(a.tree, TVM_DELETEITEM, None, Some(LPARAM(TVI_ROOT.0)));
+// ---------------------------------------------------------------------------------------------------------------
+// The tree
+
+fn populate_tree(a: &App) {
+    a.targets.borrow_mut().clear();
+    send(a.tree, TVM_DELETEITEM, 0, TVI_ROOT.0);
+    let want = a
+        .select_after
+        .borrow_mut()
+        .take()
+        .or_else(|| a.current_target.borrow().clone());
+    let mut found = None;
+    let root = insert_item(a, "Event Viewer (Local)", None, TVI_ROOT, &want, &mut found);
+    let custom = insert_item(a, "Custom Views", None, root, &want, &mut found);
+    insert_item(
+        a,
+        "Administrative Events",
+        Some(Target::AdminEvents),
+        custom,
+        &want,
+        &mut found,
+    );
+    let names: Vec<String> = a
+        .views
+        .borrow()
+        .iter()
+        .map(|v| v.view.name.clone())
+        .collect();
+    for (i, name) in names.iter().enumerate() {
+        insert_item(a, name, Some(Target::View(i)), custom, &want, &mut found);
     }
-    let mut first_log = None;
-    insert_node(a, root, TVI_ROOT, 0, &mut first_log);
-    // Select the log opened at launch. It is already open, so selecting it doesn't reopen it.
-    if let Some(item) = first_log {
-        // SAFETY: integer and handle arguments only, sent to the App's own tree view.
-        unsafe {
-            SendMessageW(
-                a.tree,
-                TVM_SELECTITEM,
-                Some(WPARAM(TVGN_CARET as usize)),
-                Some(LPARAM(item.0)),
+    let data = a.tree_data.borrow().clone();
+    if let Some(data) = data {
+        for c in &data.children {
+            insert_node(a, c, root, &want, &mut found);
+        }
+    }
+    let saved = a.settings.borrow().saved_logs.clone();
+    if !saved.is_empty() {
+        let folder = insert_item(a, "Saved Logs", None, root, &want, &mut found);
+        for path in saved {
+            let label = std::path::Path::new(&path)
+                .file_name()
+                .map(|f| f.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.clone());
+            insert_item(
+                a,
+                &label,
+                Some(Target::Log(LogId::File(path))),
+                folder,
+                &want,
+                &mut found,
             );
         }
+        expand(a, folder);
+    }
+    expand(a, root);
+    expand(a, custom);
+    // Select what was open. Selecting the already open log doesn't reopen it.
+    if let Some(item) = found {
+        send(a.tree, TVM_SELECTITEM, TVGN_CARET as usize, item.0);
     }
 }
 
-fn insert_node(
+fn expand(a: &App, item: HTREEITEM) {
+    send(a.tree, TVM_EXPAND, TVE_EXPAND.0 as usize, item.0);
+}
+
+fn same_target(a: &Target, b: &Target) -> bool {
+    match (a, b) {
+        (Target::Log(x), Target::Log(y)) => x.name().eq_ignore_ascii_case(y.name()),
+        _ => a == b,
+    }
+}
+
+fn insert_item(
     a: &App,
-    node: &LogNode,
+    label: &str,
+    target: Option<Target>,
     parent: HTREEITEM,
-    depth: usize,
-    first_log: &mut Option<HTREEITEM>,
-) {
-    let label = if node.log.is_some() && !node.enabled {
-        format!("{} (disabled)", node.label)
-    } else {
-        node.label.clone()
-    };
-    let mut text = wide(&label);
-    let param = match &node.log {
-        Some(log) => {
-            let mut logs = a.logs.borrow_mut();
-            logs.push(log.clone());
-            logs.len() as isize // 1-based; 0 means folder
+    want: &Option<Target>,
+    found: &mut Option<HTREEITEM>,
+) -> HTREEITEM {
+    let mut text = wide(label);
+    let param = match &target {
+        Some(t) => {
+            let mut targets = a.targets.borrow_mut();
+            targets.push(t.clone());
+            targets.len() as isize // 1-based; 0 means folder
         }
         None => 0,
     };
@@ -943,39 +1458,630 @@ fn insert_node(
             },
         },
     };
-    // SAFETY: `insert` and the `text` it points to outlive the synchronous SendMessageW; the tree view copies the
-    // text.
-    let item = unsafe {
-        SendMessageW(
-            a.tree,
-            TVM_INSERTITEMW,
-            None,
-            Some(LPARAM(std::ptr::from_ref(&insert) as isize)),
-        )
-    };
-    let item = HTREEITEM(item.0);
-    if first_log.is_none()
-        && node
-            .log
-            .as_ref()
-            .is_some_and(|l| l.name().eq_ignore_ascii_case(&a.startup.borrow()))
+    let item = HTREEITEM(send(
+        a.tree,
+        TVM_INSERTITEMW,
+        0,
+        std::ptr::from_ref(&insert) as isize,
+    ));
+    if found.is_none()
+        && let (Some(t), Some(w)) = (&target, want)
+        && same_target(t, w)
     {
-        *first_log = Some(item);
+        *found = Some(item);
     }
+    item
+}
+
+fn insert_node(
+    a: &App,
+    node: &LogNode,
+    parent: HTREEITEM,
+    want: &Option<Target>,
+    found: &mut Option<HTREEITEM>,
+) {
+    let label = if node.log.is_some() && !node.enabled {
+        format!("{} (disabled)", node.label)
+    } else {
+        node.label.clone()
+    };
+    let item = insert_item(
+        a,
+        &label,
+        node.log.clone().map(Target::Log),
+        parent,
+        want,
+        found,
+    );
     for c in &node.children {
-        insert_node(a, c, item, depth + 1, first_log);
+        insert_node(a, c, item, want, found);
     }
-    // Expand the root and "Windows Logs".
-    if depth == 0 || node.label == "Windows Logs" {
-        // SAFETY: integer and handle arguments only, sent to the App's own tree view.
+    if node.label == "Windows Logs" {
+        expand(a, item);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Custom views and saved logs
+
+fn load_views(a: &App) {
+    let mut views = Vec::new();
+    for dir in [views_dir(), builtin_views_dir()] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            if !path
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("xml"))
+            {
+                continue;
+            }
+            if let Some(view) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| CustomView::parse(&t))
+            {
+                views.push(ViewFile { path, view });
+            }
+        }
+    }
+    views.sort_by_key(|v| v.view.name.to_lowercase());
+    *a.views.borrow_mut() = views;
+}
+
+/// Lists Admin channels in the background, for Administrative Events.
+fn start_admin_channels(a: &App) {
+    run_in_background(a, || {
+        UiEvent::AdminChannels(evcore::modern::admin_channels())
+    });
+}
+
+fn run_in_background(a: &App, job: impl FnOnce() -> UiEvent + Send + 'static) {
+    let queue = a.ui_queue.clone();
+    let target = a.hwnd.0 as isize;
+    let _ = std::thread::Builder::new()
+        .name("evapp-task".into())
+        .spawn(move || {
+            let event = job();
+            queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(event);
+            // SAFETY: posting to a window from another thread is allowed; it fails harmlessly once the window is gone.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(target as *mut _)),
+                    WM_APP_UI,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+}
+
+fn remember_saved_log(a: &App, path: &str) {
+    let mut s = a.settings.borrow_mut();
+    if !s.saved_logs.iter().any(|p| p.eq_ignore_ascii_case(path)) {
+        s.saved_logs.push(path.to_string());
+        s.save();
+    }
+}
+
+fn current_view_index(a: &App) -> Option<usize> {
+    match a.current_target.borrow().as_ref() {
+        Some(Target::View(i)) => Some(*i),
+        _ => None,
+    }
+}
+
+/// Saves a view to `path` (or a new file in our folder), reloads the list and selects it.
+fn save_view(a: &App, view: CustomView, path: Option<PathBuf>) {
+    let path = path.unwrap_or_else(|| {
+        let dir = views_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let taken: Vec<String> = std::fs::read_dir(&dir)
+            .map(|r| {
+                r.flatten()
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        dir.join(new_file_name(&taken))
+    });
+    if let Err(e) = std::fs::write(&path, view.to_xml()) {
+        dialogs::warn(
+            a.hwnd,
+            &format!("Could not save the view to {}: {e}", path.display()),
+            "Custom View",
+        );
+        return;
+    }
+    load_views(a);
+    let index = a.views.borrow().iter().position(|v| v.path == path);
+    if let Some(i) = index {
+        *a.select_after.borrow_mut() = Some(Target::View(i));
+        // Force a reopen even if the same view was open.
+        *a.current_target.borrow_mut() = None;
+        *a.current.borrow_mut() = None;
+    }
+    populate_tree(a);
+}
+
+fn create_or_edit_view(a: &App, edit: Option<usize>) {
+    let existing = edit.and_then(|i| {
+        a.views
+            .borrow()
+            .get(i)
+            .map(|v| (v.path.clone(), v.view.clone()))
+    });
+    let (filter, manual) = match (&existing, a.spec.borrow().filter.clone()) {
+        (Some((_, v)), _) => (evcore::Filter::default(), Some(v.query.clone())),
+        (None, ViewFilter::Fields(f)) => (f, None),
+        (None, ViewFilter::Query(q)) => (evcore::Filter::default(), Some(q)),
+        (None, ViewFilter::None) => (evcore::Filter::default(), None),
+    };
+    let view_fields = match &existing {
+        Some((_, v)) => (v.name.clone(), v.description.clone(), v.paths().join(",")),
+        None => (String::new(), String::new(), current_paths(a).join(",")),
+    };
+    let input = FilterInput {
+        filter,
+        manual,
+        paths: current_paths(a),
+        sources: a.engine.sources(),
+        view: Some(view_fields),
+    };
+    let Some(out) = dialogs::filter(a.hwnd, input) else {
+        return;
+    };
+    let Some((name, description, logs)) = out.view else {
+        return;
+    };
+    let query = match out.result {
+        FilterResult::Query(q) if q.trim_start().starts_with('<') => q,
+        FilterResult::Query(q) => query_list(&logs, &q, None),
+        FilterResult::Fields(f) => f.query_list(&logs, &|_| None),
+    };
+    save_view(
+        a,
+        CustomView {
+            name,
+            description,
+            query,
+        },
+        existing.map(|(p, _)| p),
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// File dialogs and the clipboard
+
+/// Shows an Open or Save dialog. `filter` uses `|` between entries. Returns the path and the chosen filter (1-based).
+fn file_dialog(
+    owner: HWND,
+    save: bool,
+    title: &str,
+    filter: &str,
+    default_ext: &str,
+    initial: &str,
+) -> Option<(String, u32)> {
+    let mut buf = vec![0u16; 2048];
+    for (i, c) in initial.encode_utf16().take(buf.len() - 1).enumerate() {
+        buf[i] = c;
+    }
+    let filter: Vec<u16> = filter
+        .encode_utf16()
+        .map(|c| if c == '|' as u16 { 0 } else { c })
+        .chain([0, 0])
+        .collect();
+    let title = wide(title);
+    let ext = wide(default_ext);
+    let mut flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    flags |= if save {
+        OFN_OVERWRITEPROMPT
+    } else {
+        OFN_FILEMUSTEXIST
+    };
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrDefExt: PCWSTR(ext.as_ptr()),
+        Flags: flags,
+        ..Default::default()
+    };
+    // SAFETY: every pointer in `ofn` points to a local buffer that outlives the modal call, and `nMaxFile` is the
+    // file buffer's length in characters.
+    let ok = unsafe {
+        if save {
+            GetSaveFileNameW(&mut ofn)
+        } else {
+            GetOpenFileNameW(&mut ofn)
+        }
+    };
+    if !ok.as_bool() {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some((String::from_utf16_lossy(&buf[..end]), ofn.nFilterIndex))
+}
+
+fn set_clipboard(owner: HWND, text: &str) -> bool {
+    let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: the clipboard is opened and closed here. The global block is allocated with room for `w`, locked
+    // while `w` is copied into it, and handed to the clipboard, which then owns it.
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let mut ok = false;
+        if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) {
+            let p = GlobalLock(mem).cast::<u16>();
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+                let _ = GlobalUnlock(mem);
+                const CF_UNICODETEXT: u32 = 13;
+                ok = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(mem.0))).is_ok();
+            }
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Commands
+
+fn move_selection(a: &App, delta: i32) {
+    let rows = a.engine.rows();
+    if rows == 0 {
+        return;
+    }
+    let row = a
+        .selected
+        .get()
+        .and_then(|p| a.engine.row_of(p))
+        .unwrap_or(0);
+    let next = (row as i64 + delta as i64).clamp(0, rows as i64 - 1) as u64;
+    select_row(a, next);
+}
+
+fn show_properties(a: &App) {
+    if a.selected.get().is_none() || a.props_open.get() {
+        return;
+    }
+    a.props_open.set(true);
+    let source = PropertiesSource {
+        text: Box::new(|mode| with_app(|a| event_text(a, mode)).unwrap_or_default()),
+        step: Box::new(|d| {
+            with_app(|a| move_selection(a, d));
+        }),
+        copy: Box::new(|xml| {
+            with_app(|a| copy_selected(a, xml));
+        }),
+    };
+    dialogs::properties(a.hwnd, 0, source);
+    a.props_open.set(false);
+}
+
+fn copy_selected(a: &App, as_xml: bool) {
+    // SAFETY: no arguments.
+    let focus = unsafe { GetFocus() };
+    if focus == a.detail {
+        // Copy the selected text of the detail pane, as an edit control does.
+        send(a.detail, WM_COPY, 0, 0);
+        return;
+    }
+    if let Some(pos) = a.selected.get() {
+        set_status(a, 2, "Copying…");
+        a.engine.copy(pos, as_xml);
+    }
+}
+
+fn filter_current_log(a: &App) {
+    if a.current.borrow().is_none() {
+        return;
+    }
+    let (filter, manual) = match a.spec.borrow().filter.clone() {
+        ViewFilter::Fields(f) => (f, None),
+        ViewFilter::Query(q) => (evcore::Filter::default(), Some(q)),
+        ViewFilter::None => (evcore::Filter::default(), None),
+    };
+    let input = FilterInput {
+        filter,
+        manual,
+        paths: current_paths(a),
+        sources: a.engine.sources(),
+        view: None,
+    };
+    let Some(out) = dialogs::filter(a.hwnd, input) else {
+        return;
+    };
+    let filter = match out.result {
+        FilterResult::Fields(f) if f.is_empty() => ViewFilter::None,
+        FilterResult::Fields(f) => ViewFilter::Fields(f),
+        FilterResult::Query(q) => {
+            if matches!(a.current.borrow().as_ref(), Some(LogId::Query { .. })) {
+                dialogs::warn(
+                    a.hwnd,
+                    "XML filters work on a single log. To change which events a custom view shows, use Edit \
+                     Custom View.",
+                    "Filter",
+                );
+                return;
+            }
+            ViewFilter::Query(q)
+        }
+    };
+    let mut spec = a.spec.borrow().clone();
+    spec.filter = filter;
+    set_spec(a, spec);
+}
+
+fn find(a: &App, ask: bool) {
+    let (text, down) = a.find.borrow().clone();
+    let (text, down) = if ask || text.is_empty() {
+        match dialogs::find(a.hwnd, &text, down) {
+            Some(x) => x,
+            None => return,
+        }
+    } else {
+        (text, down)
+    };
+    *a.find.borrow_mut() = (text.clone(), down);
+    let from = a.selected.get().and_then(|p| a.engine.row_of(p));
+    a.searching.set(true);
+    set_status(a, 2, &format!("Searching for \"{text}\"… Esc stops."));
+    a.engine.find(&text, from, down);
+}
+
+fn save_events(a: &App, filtered: bool) {
+    if a.current.borrow().is_none() {
+        return;
+    }
+    let filtered = filtered && !a.spec.borrow().filter.is_none();
+    let name = log_name(a)
+        .chars()
+        .map(|c| if "\\/:*?\"<>|".contains(c) { '-' } else { c })
+        .collect::<String>();
+    let Some((mut path, index)) = file_dialog(
+        a.hwnd,
+        true,
+        if filtered {
+            "Save Filtered Events As"
+        } else {
+            "Save All Events As"
+        },
+        "Event Files (*.evtx)|*.evtx|XML (*.xml)|*.xml|Text (Tab delimited) (*.txt)|*.txt|CSV (Comma delimited) (*.csv)|*.csv",
+        "evtx",
+        &name,
+    ) else {
+        return;
+    };
+    let (format, ext) = match index {
+        2 => (ExportFormat::Xml, ".xml"),
+        3 => (ExportFormat::Txt, ".txt"),
+        4 => (ExportFormat::Csv, ".csv"),
+        _ => (ExportFormat::Evtx, ".evtx"),
+    };
+    if !path.to_ascii_lowercase().ends_with(ext) {
+        path.push_str(ext);
+    }
+    set_status(a, 2, "Saving…");
+    a.engine.export(path, format, filtered);
+}
+
+fn open_saved_log(a: &App) {
+    let Some((path, _)) = file_dialog(
+        a.hwnd,
+        false,
+        "Open Saved Log",
+        "Event Logs (*.evtx;*.evt;*.etl)|*.evtx;*.evt;*.etl|All Files (*.*)|*.*",
+        "evtx",
+        "",
+    ) else {
+        return;
+    };
+    remember_saved_log(a, &path);
+    *a.select_after.borrow_mut() = Some(Target::Log(LogId::File(path)));
+    populate_tree(a);
+}
+
+fn clear_log(a: &App) {
+    let Some(channel) = current_channel(a) else {
+        dialogs::warn(
+            a.hwnd,
+            "Only logs on this computer can be cleared.",
+            "Clear Log",
+        );
+        return;
+    };
+    let answer = dialog::message(
+        a.hwnd,
+        &format!("Do you want to save \"{channel}\" before clearing it?"),
+        "Clear Log",
+        MB_YESNOCANCEL | MB_ICONQUESTION,
+    );
+    let backup = match answer {
+        IDYES => match file_dialog(
+            a.hwnd,
+            true,
+            "Save Log Before Clearing",
+            "Event Files (*.evtx)|*.evtx",
+            "evtx",
+            &channel.replace('/', "-"),
+        ) {
+            Some((p, _)) => Some(p),
+            None => return,
+        },
+        IDNO => None,
+        _ => return,
+    };
+    set_status(a, 2, &format!("Clearing {channel}…"));
+    run_in_background(a, move || {
+        UiEvent::Done(
+            "Clear Log",
+            evcore::modern::clear_log(&channel, backup.as_deref())
+                .map(|()| format!("Cleared {channel}.")),
+        )
+    });
+}
+
+fn log_properties(a: &App) {
+    let Some(channel) = current_channel(a) else {
+        dialogs::warn(
+            a.hwnd,
+            "Log Properties are available for the logs on this computer, not for saved logs or custom views.",
+            "Log Properties",
+        );
+        return;
+    };
+    set_status(a, 2, "Reading log properties…");
+    run_in_background(a, move || {
+        UiEvent::LogProperties(evcore::modern::log_properties(&channel))
+    });
+}
+
+fn handle_ui_events(a: &App) {
+    let events: Vec<UiEvent> = a
+        .ui_queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+        .collect();
+    for e in events {
+        match e {
+            UiEvent::AdminChannels(c) => {
+                *a.admin_channels.borrow_mut() = Some(c);
+                if a.pending_admin.get() {
+                    open_target(a, Target::AdminEvents);
+                }
+            }
+            UiEvent::LogProperties(Err(e)) => {
+                set_status(a, 2, &e.message);
+                dialogs::warn(a.hwnd, &e.message, "Log Properties");
+            }
+            UiEvent::LogProperties(Ok(p)) => {
+                set_status(a, 2, &log_name(a));
+                let channel = p.name.clone();
+                match dialogs::log_properties(a.hwnd, p) {
+                    Some(LogPropsResult::Save {
+                        enabled,
+                        max_size,
+                        retention,
+                    }) => run_in_background(a, move || {
+                        UiEvent::Done(
+                            "Log Properties",
+                            evcore::modern::save_log_properties(
+                                &channel, enabled, max_size, retention,
+                            )
+                            .map(|()| format!("Saved the settings of {channel}.")),
+                        )
+                    }),
+                    Some(LogPropsResult::Clear) => clear_log(a),
+                    None => {}
+                }
+            }
+            UiEvent::Done(title, Ok(text)) => {
+                set_status(a, 2, &text);
+                if title == "Clear Log" {
+                    reopen(a);
+                }
+            }
+            UiEvent::Done(title, Err(e)) => {
+                set_status(a, 2, &e.message);
+                let hint = if e.is_access_denied() {
+                    "\n\nThis needs administrator rights: use File > Restart as administrator."
+                } else {
+                    ""
+                };
+                dialogs::warn(a.hwnd, &format!("{}{hint}", e.message), title);
+            }
+        }
+    }
+}
+
+fn update_menu_checks(a: &App) {
+    let s = a.settings.borrow();
+    toggle_menu(a, IDM_ALL_LOGS, s.all_logs);
+    toggle_menu(a, IDM_USE_CLASSIC, a.use_classic.get());
+    for (i, id) in [IDM_DETAIL_GENERAL, IDM_DETAIL_FRIENDLY, IDM_DETAIL_XML]
+        .into_iter()
+        .enumerate()
+    {
+        toggle_menu(a, id, s.detail_mode == i as u8);
+    }
+}
+
+fn toggle_menu(a: &App, id: u16, on: bool) {
+    // SAFETY: `a.menu` is the App's live menu; integer arguments only.
+    unsafe {
+        CheckMenuItem(
+            a.menu,
+            id as u32,
+            (MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED }).0,
+        );
+    }
+}
+
+/// Greys out commands that don't apply to what's open.
+fn update_menu_state(a: &App) {
+    let open = a.current.borrow().is_some();
+    let channel = current_channel(a).is_some();
+    let view = current_view_index(a).is_some();
+    let selected = a.selected.get().is_some();
+    let filtered = !a.spec.borrow().filter.is_none();
+    let set = |id: u16, on: bool| {
+        // SAFETY: `a.menu` is the App's live menu; integer arguments only.
         unsafe {
-            SendMessageW(
-                a.tree,
-                TVM_EXPAND,
-                Some(WPARAM(TVE_EXPAND.0 as usize)),
-                Some(LPARAM(item.0)),
+            let _ = EnableMenuItem(
+                a.menu,
+                id as u32,
+                MF_BYCOMMAND | if on { MF_ENABLED } else { MF_GRAYED },
             );
         }
+    };
+    set(IDM_SAVE_ALL, open);
+    set(IDM_SAVE_FILTERED, filtered);
+    set(IDM_FILTER, open);
+    set(IDM_CLEAR_FILTER, filtered);
+    set(IDM_FIND, open);
+    set(IDM_FIND_NEXT, open);
+    set(IDM_PROPERTIES, selected);
+    set(IDM_COPY, selected);
+    set(IDM_COPY_XML, selected);
+    set(IDM_EDIT_VIEW, view);
+    set(IDM_DELETE_VIEW, view);
+    set(IDM_EXPORT_VIEW, view);
+    set(IDM_CLEAR_LOG, channel);
+    set(IDM_LOG_PROPERTIES, channel);
+}
+
+fn context_menu(a: &App) {
+    // SAFETY: the popup menu is created, shown modally and destroyed here; strings are static literals.
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let item = |id: u16, text: PCWSTR| {
+            let _ = AppendMenuW(menu, MF_STRING, id as usize, text);
+        };
+        item(IDM_PROPERTIES, w!("Event &Properties"));
+        item(IDM_COPY, w!("&Copy Details as Text"));
+        item(IDM_COPY_XML, w!("Copy as &XML"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        item(IDM_FILTER, w!("&Filter Current Log..."));
+        item(IDM_FIND, w!("F&ind..."));
+        item(IDM_CREATE_VIEW, w!("Create Custom &View..."));
+        item(IDM_SAVE_ALL, w!("&Save All Events As..."));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, None, a.hwnd, None);
+        let _ = DestroyMenu(menu);
     }
 }
 
@@ -1006,9 +2112,8 @@ unsafe fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
                 }
                 LVN_ODCACHEHINT => {
                     let hint = &*(lparam.0 as *const NMLVCACHEHINT);
-                    let (from, to) =
-                        flip_range(a, hint.iFrom.max(0) as u64, hint.iTo.max(0) as u64);
-                    a.engine.hint(from, to);
+                    a.engine
+                        .hint(hint.iFrom.max(0) as u64, hint.iTo.max(0) as u64);
                     return Some(LRESULT(0));
                 }
                 LVN_ITEMCHANGED => {
@@ -1016,7 +2121,7 @@ unsafe fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
                     let now = nm.uNewState & LVIS_SELECTED.0 != 0;
                     let before = nm.uOldState & LVIS_SELECTED.0 != 0;
                     if now && !before && nm.iItem >= 0 {
-                        a.selected.set(Some(flip(a, nm.iItem as u64)));
+                        a.selected.set(a.engine.position(nm.iItem as u64));
                         show_selected(a);
                     }
                     return Some(LRESULT(0));
@@ -1026,17 +2131,26 @@ unsafe fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
                     on_column_click(a, nm.iSubItem);
                     return Some(LRESULT(0));
                 }
+                NM_DBLCLK | NM_RETURN => {
+                    show_properties(a);
+                    return Some(LRESULT(0));
+                }
+                NM_RCLICK => {
+                    update_menu_state(a);
+                    context_menu(a);
+                    return Some(LRESULT(0));
+                }
                 _ => {}
             }
         } else if hdr.hwndFrom == a.tree && hdr.code == TVN_SELCHANGEDW {
             let nm = &*(lparam.0 as *const NMTREEVIEWW);
             let index = nm.itemNew.lParam.0;
             if index > 0 {
-                let log = a.logs.borrow().get(index as usize - 1).cloned();
-                // Compare in its own statement so the borrow ends before open_log borrows mutably.
-                let already_open = log.is_some() && *a.current.borrow() == log;
-                if let (Some(log), false) = (log, already_open) {
-                    open_log(a, log);
+                let target = a.targets.borrow().get(index as usize - 1).cloned();
+                // Compare in its own statement so the borrow ends before open_target borrows mutably.
+                let already_open = target.is_some() && *a.current_target.borrow() == target;
+                if let (Some(t), false) = (target, already_open) {
+                    open_target(a, t);
                 }
             }
             return Some(LRESULT(0));
@@ -1046,17 +2160,6 @@ unsafe fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
     .flatten()
 }
 
-fn toggle_menu(a: &App, id: u16, on: bool) {
-    // SAFETY: `a.menu` is the App's live menu; integer arguments only.
-    unsafe {
-        CheckMenuItem(
-            a.menu,
-            id as u32,
-            (MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED }).0,
-        );
-    }
-}
-
 fn on_command(id: u16) {
     with_app(|a| match id {
         // SAFETY: `a.hwnd` is the live main window.
@@ -1064,15 +2167,143 @@ fn on_command(id: u16) {
             let _ = DestroyWindow(a.hwnd);
         },
         IDM_REFRESH => reopen(a),
-        IDM_SHOW_XML => {
-            a.show_xml.set(!a.show_xml.get());
-            toggle_menu(a, IDM_SHOW_XML, a.show_xml.get());
+        IDM_OPEN_SAVED => open_saved_log(a),
+        IDM_SAVE_ALL => save_events(a, false),
+        IDM_SAVE_FILTERED => save_events(a, true),
+        IDM_FILTER => filter_current_log(a),
+        IDM_CLEAR_FILTER => {
+            let mut spec = a.spec.borrow().clone();
+            spec.filter = ViewFilter::None;
+            set_spec(a, spec);
+        }
+        IDM_FIND => find(a, true),
+        IDM_FIND_NEXT => find(a, false),
+        IDM_STOP => {
+            if a.searching.replace(false) {
+                a.engine.cancel_find();
+                set_status(a, 2, "Search stopped.");
+            }
+            a.engine.cancel_export();
+        }
+        IDM_PROPERTIES => show_properties(a),
+        IDM_COPY => copy_selected(a, false),
+        IDM_COPY_XML => copy_selected(a, true),
+        IDM_CREATE_VIEW => create_or_edit_view(a, None),
+        IDM_EDIT_VIEW => {
+            if let Some(i) = current_view_index(a) {
+                create_or_edit_view(a, Some(i));
+            }
+        }
+        IDM_DELETE_VIEW => {
+            let Some(i) = current_view_index(a) else {
+                return;
+            };
+            let Some((path, name)) = a
+                .views
+                .borrow()
+                .get(i)
+                .map(|v| (v.path.clone(), v.view.name.clone()))
+            else {
+                return;
+            };
+            if dialog::message(
+                a.hwnd,
+                &format!("Delete the custom view \"{name}\"?"),
+                "Delete Custom View",
+                MB_YESNO | MB_ICONQUESTION,
+            ) != IDYES
+            {
+                return;
+            }
+            if let Err(e) = std::fs::remove_file(&path) {
+                dialogs::warn(
+                    a.hwnd,
+                    &format!("Could not delete {}: {e}", path.display()),
+                    "Delete Custom View",
+                );
+                return;
+            }
+            load_views(a);
+            *a.select_after.borrow_mut() = Some(Target::AdminEvents);
+            *a.current_target.borrow_mut() = None;
+            populate_tree(a);
+        }
+        IDM_EXPORT_VIEW => {
+            let Some(view) =
+                current_view_index(a).and_then(|i| a.views.borrow().get(i).map(|v| v.view.clone()))
+            else {
+                return;
+            };
+            if let Some((path, _)) = file_dialog(
+                a.hwnd,
+                true,
+                "Export Custom View",
+                "Custom View (*.xml)|*.xml",
+                "xml",
+                &view.name,
+            ) && let Err(e) = std::fs::write(&path, view.to_xml())
+            {
+                dialogs::warn(
+                    a.hwnd,
+                    &format!("Could not save {path}: {e}"),
+                    "Export Custom View",
+                );
+            }
+        }
+        IDM_IMPORT_VIEW => {
+            let Some((path, _)) = file_dialog(
+                a.hwnd,
+                false,
+                "Import Custom View",
+                "Custom View (*.xml)|*.xml",
+                "xml",
+                "",
+            ) else {
+                return;
+            };
+            match std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| CustomView::parse(&t))
+            {
+                Some(v) => save_view(a, v, None),
+                None => dialogs::warn(
+                    a.hwnd,
+                    "That file isn't a custom view saved by Event Viewer.",
+                    "Import Custom View",
+                ),
+            }
+        }
+        IDM_CLEAR_LOG => clear_log(a),
+        IDM_LOG_PROPERTIES => log_properties(a),
+        IDM_COLUMNS => {
+            remember_columns(a);
+            let current = a.settings.borrow().columns.clone();
+            if let Some(cols) = dialogs::columns(a.hwnd, &current) {
+                a.settings.borrow_mut().columns = cols;
+                a.settings.borrow().save();
+                rebuild_columns(a);
+            }
+        }
+        IDM_ALL_LOGS => {
+            let all = !a.settings.borrow().all_logs;
+            a.settings.borrow_mut().all_logs = all;
+            a.settings.borrow().save();
+            a.engine.set_backends(backends(a.use_classic.get(), all));
+            a.engine.enumerate();
+            set_status(a, 2, "Listing logs…");
+            update_menu_checks(a);
+        }
+        IDM_DETAIL_GENERAL | IDM_DETAIL_FRIENDLY | IDM_DETAIL_XML => {
+            a.settings.borrow_mut().detail_mode = (id - IDM_DETAIL_GENERAL) as u8;
+            a.settings.borrow().save();
+            update_menu_checks(a);
             show_selected(a);
         }
         IDM_USE_CLASSIC => {
             a.use_classic.set(!a.use_classic.get());
-            toggle_menu(a, IDM_USE_CLASSIC, a.use_classic.get());
-            a.engine.set_backends(backends(a.use_classic.get()));
+            update_menu_checks(a);
+            a.engine
+                .set_backends(backends(a.use_classic.get(), a.settings.borrow().all_logs));
             reopen(a);
         }
         IDM_CLASSIC_VIEWER => open_classic_viewer(),
@@ -1093,24 +2324,21 @@ fn on_command(id: u16) {
                 }
             }
         },
-        // SAFETY: `text` is NUL-terminated and outlives the modal MessageBoxW.
-        IDM_ABOUT => unsafe {
-            let text = wide(&format!(
-                "event-viewer-rs {}\n\nA fast, non-blocking replacement for the Windows Event Viewer.",
-                env!("CARGO_PKG_VERSION")
-            ));
-            MessageBoxW(
-                Some(a.hwnd),
-                PCWSTR(text.as_ptr()),
-                w!("About"),
+        IDM_ABOUT => {
+            dialog::message(
+                a.hwnd,
+                &format!(
+                    "event-viewer-rs {}\n\nA fast, non-blocking replacement for the Windows Event Viewer.",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                "About",
                 MB_OK | MB_ICONINFORMATION,
             );
-        },
+        }
         _ => {}
     });
 }
 
-/// Checks for the legacy viewer off the UI thread (it reads the registry), then launches it or explains why not.
 fn open_classic_viewer() {
     std::thread::spawn(|| {
         let message = match classic_viewer_status() {
@@ -1181,6 +2409,14 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         }
         WM_APP_NOTICE => {
             with_app(handle_notices);
+            LRESULT(0)
+        }
+        WM_APP_UI => {
+            with_app(handle_ui_events);
+            LRESULT(0)
+        }
+        WM_INITMENUPOPUP => {
+            with_app(update_menu_state);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == NEW_EVENTS_TIMER => {
@@ -1273,6 +2509,10 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             LRESULT(0)
         }
         WM_DESTROY => {
+            with_app(|a| {
+                remember_columns(a);
+                a.settings.borrow().save();
+            });
             // SAFETY: no arguments; this ends the message loop.
             unsafe { PostQuitMessage(0) };
             LRESULT(0)

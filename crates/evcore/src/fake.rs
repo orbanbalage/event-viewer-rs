@@ -36,7 +36,10 @@ pub fn fake_row(i: u64) -> RowData {
         opcode: 0,
         keywords: 0,
         computer: "TESTPC".into(),
-        user_sid: None,
+        user_sid: i.is_multiple_of(5).then(|| "S-1-5-18".to_string()),
+        process_id: (i % 13) as u32,
+        thread_id: (i % 17) as u32,
+        channel: "Application".into(),
         locator: i,
     }
 }
@@ -93,9 +96,39 @@ impl OpenLog for FakeLog {
         Ok(Formatted {
             task_category: format!("Task {}", row.task),
             message: format!("Event {}", row.event_id),
-            user: String::new(),
+            user: row
+                .user_sid
+                .as_ref()
+                .map(|_| "NT AUTHORITY\\SYSTEM".to_string())
+                .unwrap_or_default(),
+            opcode: "Info".into(),
+            keywords: "Classic".into(),
         })
     }
+    /// Understands only `EventID=N`, enough for tests.
+    fn matching_records(&self, query: &str) -> Result<Vec<u64>> {
+        let id: u32 = query
+            .split("EventID=")
+            .nth(1)
+            .and_then(|r| {
+                r.chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse()
+                    .ok()
+            })
+            .ok_or_else(|| Error::new("The fake backend only understands EventID=N."))?;
+        Ok((0..self.rows)
+            .map(fake_row)
+            .filter(|r| r.event_id == id)
+            .map(|r| r.record_id)
+            .collect())
+    }
+
+    fn export_evtx(&self, query: Option<&str>, target: &str) -> Result<()> {
+        std::fs::write(target, query.unwrap_or("*")).map_err(|e| Error::new(e.to_string()))
+    }
+
     fn details_xml(&self, row: &RowData) -> Result<String> {
         Ok(format!(
             "<Event><System><EventRecordID>{}</EventRecordID></System></Event>",

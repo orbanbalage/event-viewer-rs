@@ -4,8 +4,12 @@
 //! user is looking at, and all reading and formatting happens on worker threads.
 
 pub mod backend;
+pub mod customview;
 pub mod engine;
+pub mod eventxml;
 pub mod fake;
+pub mod filter;
+pub mod index;
 pub mod model;
 
 #[cfg(windows)]
@@ -18,5 +22,6 @@ pub mod modern;
 mod wide;
 
 pub use backend::{Backend, Error, OpenLog, Result};
-pub use engine::{Engine, Notice};
-pub use model::{Formatted, Level, LogId, LogNode, RowData};
+pub use engine::{Engine, ExportFormat, Notice, Sort, ViewFilter, ViewSpec};
+pub use filter::Filter;
+pub use model::{Column, Formatted, Level, LogId, LogNode, RowData};
