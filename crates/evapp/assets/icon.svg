@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+<!-- event-viewer-rs app icon, drawn from scratch: a spiral-bound log book, a warning sign, an error badge and an "rs" tag
+     (Alfa Slab One, OFL, converted to outlines; Rust orange #D34516). -->
+<defs>
+<linearGradient id="cover" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3f8ae6"/><stop offset="1" stop-color="#1b4f9e"/></linearGradient>
+<linearGradient id="warn" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe066"/><stop offset="1" stop-color="#f5b800"/></linearGradient>
+<linearGradient id="err" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ef5350"/><stop offset="1" stop-color="#b71c1c"/></linearGradient>
+<linearGradient id="rust" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e25a2c"/><stop offset="1" stop-color="#D34516"/></linearGradient>
+</defs>
+<rect x="44" y="22" width="166" height="204" rx="12" fill="#0d2b55" opacity="0.22" transform="translate(5 6)"/>
+<rect x="52" y="26" width="160" height="196" rx="10" fill="#f7f8fa" stroke="#8a95a3" stroke-width="3"/>
+<rect x="44" y="18" width="160" height="200" rx="12" fill="url(#cover)" stroke="#123c7a" stroke-width="4"/>
+<rect x="84" y="50" width="96" height="40" rx="6" fill="#ffffff" opacity="0.92"/>
+<rect x="94" y="62" width="76" height="6" rx="3" fill="#7d93b2"/><rect x="94" y="74" width="52" height="6" rx="3" fill="#7d93b2"/>
+<rect x="35.6" y="35.0" width="28.8" height="9.9" rx="5.0" fill="#e9edf2" stroke="#55606e" stroke-width="3"/>
+<rect x="35.6" y="61.0" width="28.8" height="9.9" rx="5.0" fill="#e9edf2" stroke="#55606e" stroke-width="3"/>
+<rect x="35.6" y="87.0" width="28.8" height="9.9" rx="5.0" fill="#e9edf2" stroke="#55606e" stroke-width="3"/>
+<rect x="35.6" y="113.0" width="28.8" height="9.9" rx="5.0" fill="#e9edf2" stroke="#55606e" stroke-width="3"/>
+<rect x="35.6" y="139.1" width="28.8" height="9.9" rx="5.0" fill="#e9edf2" stroke="#55606e" stroke-width="3"/>
+<rect x="35.6" y="165.1" width="28.8" height="9.9" rx="5.0" fill="#e9edf2" stroke="#55606e" stroke-width="3"/>
+<rect x="35.6" y="191.1" width="28.8" height="9.9" rx="5.0" fill="#e9edf2" stroke="#55606e" stroke-width="3"/>
+<circle cx="196" cy="62" r="36" fill="url(#err)" stroke="#7f1010" stroke-width="5"/>
+<path d="M180 46 L212 78 M212 46 L180 78" stroke="#ffffff" stroke-width="11" stroke-linecap="round"/>
+<path d="M64 140 L114 234 H14 Z" fill="url(#warn)" stroke="#8a6500" stroke-width="6" stroke-linejoin="round"/>
+<rect x="58" y="166" width="12" height="38" rx="5" fill="#3a2a00"/><circle cx="64" cy="219" r="7" fill="#3a2a00"/>
+<rect x="124" y="160" width="126" height="84" rx="16" fill="url(#rust)" stroke="#7a2508" stroke-width="5"/>
+<path transform="translate(140.16 226.75) scale(0.08904)" d="M513 -556V-365Q472 -382 425 -382Q362 -382 328.0 -349.0Q294 -316 294 -251V-164H384V0H20V-164H64V-392H20V-556H294V-483Q322 -525 358.0 -547.5Q394 -570 445 -570Q465 -570 483.0 -566.0Q501 -562 513 -556Z M545 -26V-174H707V-164Q707 -116 768 -116Q822 -116 822 -153Q822 -173 806.5 -183.0Q791 -193 752 -200L702 -209Q545 -237 545 -387Q545 -474 611.0 -522.0Q677 -570 789 -570Q914 -570 1000 -528V-389H848V-399Q848 -419 834.5 -429.5Q821 -440 795 -440Q745 -440 745 -408Q745 -391 759.0 -382.0Q773 -373 810 -365L867 -354Q956 -337 994.0 -291.0Q1032 -245 1032 -173Q1032 -82 968.5 -34.0Q905 14 788 14Q662 14 545 -26Z" fill="#ffffff"/>
+</svg>

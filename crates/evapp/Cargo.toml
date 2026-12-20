@@ -10,6 +10,9 @@ publish.workspace = true
 name = "event-viewer-rs"
 path = "src/main.rs"
 
+[build-dependencies]
+embed-resource = "3"
+
 [dependencies]
 evcore = { path = "../evcore" }
 

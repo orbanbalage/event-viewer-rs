@@ -18,7 +18,12 @@ if (-not [System.Diagnostics.EventLog]::SourceExists($source)) {
 }
 # Write one event so the log file exists, then grow it with wevtutil. Setting MaximumKilobytes through .NET only
 # changes the registry, and the service keeps the 1 MB default until restarted, so the log would wrap.
-[System.Diagnostics.EventLog]::WriteEntry($source, 'EvBench created.')
+# Right after CreateEventSource the event log service may not have picked up the new log yet, and WriteEntry fails
+# with "Cannot open log for source". Retry for up to ~10 s.
+for ($try = 1; ; $try++) {
+    try { [System.Diagnostics.EventLog]::WriteEntry($source, 'EvBench created.'); break }
+    catch { if ($try -ge 20) { throw }; Start-Sleep -Milliseconds 500 }
+}
 & wevtutil.exe sl $log /ms:1073741824 /rt:false /ab:false
 if ($LASTEXITCODE -ne 0) { throw "wevtutil sl failed with $LASTEXITCODE" }
 & wevtutil.exe cl $log

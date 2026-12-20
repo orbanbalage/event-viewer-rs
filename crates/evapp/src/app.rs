@@ -46,6 +46,8 @@ use windows::core::{PCWSTR, PWSTR, w};
 const WM_APP_NOTICE: u32 = WM_APP + 1;
 /// Results from the app's own background threads (log properties, clearing, ...).
 const WM_APP_UI: u32 = WM_APP + 2;
+/// Resource ID of the app icon in app.rc (MAKEINTRESOURCE(1)).
+const APP_ICON_ID: usize = 1;
 
 /// `--smoke-test`: open the default log, wait for rows to appear, close, and exit 0 (or 2 if no rows appeared).
 /// CI runs this to catch crashes at launch and at exit.
@@ -262,7 +264,14 @@ pub fn run() {
             lpfnWndProc: Some(wndproc),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            // The icon compiled in from app.rc; fall back to the stock one if the resource is missing. Windows
+            // picks the small (title bar) size from the same resource because hIconSm is left null.
+            hIcon: LoadIconW(
+                Some(instance),
+                PCWSTR(std::ptr::without_provenance(APP_ICON_ID)),
+            )
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default(),
             hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as usize as *mut _),
             lpszClassName: class,
             ..Default::default()
