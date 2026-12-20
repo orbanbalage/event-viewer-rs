@@ -7,14 +7,25 @@ use std::fmt;
 pub enum LogId {
     /// A channel by its full name, e.g. `System` or `Microsoft-Windows-PowerShell/Operational`.
     Channel(String),
-    /// A saved `.evtx` file.
+    /// A saved `.evtx`, `.evt` or `.etl` file.
     File(String),
+    /// A custom view: a structured query (`<QueryList>` XML) that can span several logs.
+    Query { name: String, xml: String },
 }
 
 impl LogId {
     pub fn name(&self) -> &str {
         match self {
             LogId::Channel(n) | LogId::File(n) => n,
+            LogId::Query { name, .. } => name,
+        }
+    }
+
+    /// The channel name or file path a single-log source reads, `None` for a multi-log query.
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            LogId::Channel(n) | LogId::File(n) => Some(n),
+            LogId::Query { .. } => None,
         }
     }
 }
@@ -41,6 +52,15 @@ pub enum Level {
     Other(u8),
 }
 
+/// The levels the Filter dialog offers, in the built-in dialog's order.
+pub const FILTER_LEVELS: &[(Level, &str)] = &[
+    (Level::Critical, "Critical"),
+    (Level::Warning, "Warning"),
+    (Level::Verbose, "Verbose"),
+    (Level::Error, "Error"),
+    (Level::Information, "Information"),
+];
+
 /// Keyword bits the Security log uses instead of levels.
 pub const KEYWORD_AUDIT_FAILURE: u64 = 0x0010_0000_0000_0000;
 pub const KEYWORD_AUDIT_SUCCESS: u64 = 0x0020_0000_0000_0000;
@@ -62,6 +82,49 @@ impl Level {
             4 => Level::Information,
             5 => Level::Verbose,
             n => Level::Other(n),
+        }
+    }
+
+    /// Packs the level into one byte, for the index.
+    pub fn to_byte(self) -> u8 {
+        match self {
+            Level::LogAlways => 0xF0,
+            Level::Critical => 0xF1,
+            Level::Error => 0xF2,
+            Level::Warning => 0xF3,
+            Level::Information => 0xF4,
+            Level::Verbose => 0xF5,
+            Level::AuditSuccess => 0xF6,
+            Level::AuditFailure => 0xF7,
+            Level::Other(n) => n.min(0xEF),
+        }
+    }
+
+    pub fn from_byte(b: u8) -> Level {
+        match b {
+            0xF0 => Level::LogAlways,
+            0xF1 => Level::Critical,
+            0xF2 => Level::Error,
+            0xF3 => Level::Warning,
+            0xF4 => Level::Information,
+            0xF5 => Level::Verbose,
+            0xF6 => Level::AuditSuccess,
+            0xF7 => Level::AuditFailure,
+            n => Level::Other(n),
+        }
+    }
+
+    /// Sort rank, most severe first.
+    pub fn severity(self) -> u8 {
+        match self {
+            Level::Critical => 0,
+            Level::Error => 1,
+            Level::AuditFailure => 2,
+            Level::Warning => 3,
+            Level::Information | Level::LogAlways => 4,
+            Level::AuditSuccess => 5,
+            Level::Verbose => 6,
+            Level::Other(n) => 7u8.saturating_add(n),
         }
     }
 
@@ -94,6 +157,10 @@ pub struct RowData {
     pub computer: String,
     /// User SID as a string (`S-1-5-18`), if the event has one.
     pub user_sid: Option<String>,
+    pub process_id: u32,
+    pub thread_id: u32,
+    /// The channel the event was logged to (`System`). Custom views mix events from several logs.
+    pub channel: String,
     /// Backend-specific locator used to re-read this exact event (for formatting and details).
     pub locator: u64,
 }
@@ -105,6 +172,150 @@ pub struct Formatted {
     pub message: String,
     /// Account name for the event's user SID (`DOMAIN\\name`), empty if the event has no user.
     pub user: String,
+    /// Opcode name (`Info`, `Start`), empty if the provider has none.
+    pub opcode: String,
+    /// Keyword names joined with commas (`Classic`, `Audit Success`).
+    pub keywords: String,
+}
+
+/// The list columns, as offered by View > Add/Remove Columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Column {
+    Level,
+    DateTime,
+    Source,
+    EventId,
+    TaskCategory,
+    User,
+    Opcode,
+    Log,
+    Computer,
+    ProcessId,
+    ThreadId,
+    Keywords,
+    RecordId,
+}
+
+impl Column {
+    pub const ALL: [Column; 13] = [
+        Column::Level,
+        Column::DateTime,
+        Column::Source,
+        Column::EventId,
+        Column::TaskCategory,
+        Column::User,
+        Column::Opcode,
+        Column::Log,
+        Column::Computer,
+        Column::ProcessId,
+        Column::ThreadId,
+        Column::Keywords,
+        Column::RecordId,
+    ];
+
+    /// The built-in viewer's default columns.
+    pub const DEFAULT: [Column; 5] = [
+        Column::Level,
+        Column::DateTime,
+        Column::Source,
+        Column::EventId,
+        Column::TaskCategory,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Column::Level => "Level",
+            Column::DateTime => "Date and Time",
+            Column::Source => "Source",
+            Column::EventId => "Event ID",
+            Column::TaskCategory => "Task Category",
+            Column::User => "User",
+            Column::Opcode => "Operational Code",
+            Column::Log => "Log",
+            Column::Computer => "Computer",
+            Column::ProcessId => "Process ID",
+            Column::ThreadId => "Thread ID",
+            Column::Keywords => "Keywords",
+            Column::RecordId => "Record ID",
+        }
+    }
+
+    /// Stable short name, for the settings file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Column::Level => "level",
+            Column::DateTime => "date",
+            Column::Source => "source",
+            Column::EventId => "id",
+            Column::TaskCategory => "task",
+            Column::User => "user",
+            Column::Opcode => "opcode",
+            Column::Log => "log",
+            Column::Computer => "computer",
+            Column::ProcessId => "pid",
+            Column::ThreadId => "tid",
+            Column::Keywords => "keywords",
+            Column::RecordId => "record",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Option<Column> {
+        Column::ALL.into_iter().find(|c| c.key() == k)
+    }
+
+    pub fn default_width(self) -> i32 {
+        match self {
+            Column::Level => 110,
+            Column::DateTime => 170,
+            Column::Source => 220,
+            Column::EventId | Column::ProcessId | Column::ThreadId => 80,
+            Column::TaskCategory | Column::User => 160,
+            Column::Opcode | Column::Keywords | Column::Computer | Column::Log => 140,
+            Column::RecordId => 90,
+        }
+    }
+
+    /// Whether the column's text needs publisher metadata (filled in by the formatter, not stored in the index).
+    pub fn needs_format(self) -> bool {
+        matches!(
+            self,
+            Column::TaskCategory | Column::User | Column::Opcode | Column::Keywords
+        )
+    }
+
+    /// Text of a column that doesn't need formatting. `log` is shown when the row has no channel of its own.
+    pub fn plain_text(self, row: &RowData, log: &str, time: &dyn Fn(u64) -> String) -> String {
+        match self {
+            Column::Level => row.level.label(),
+            Column::DateTime => time(row.time_created),
+            Column::Source => row.provider.clone(),
+            Column::EventId => row.event_id.to_string(),
+            Column::Log => {
+                if row.channel.is_empty() {
+                    log.to_string()
+                } else {
+                    row.channel.clone()
+                }
+            }
+            Column::Computer => row.computer.clone(),
+            Column::ProcessId => row.process_id.to_string(),
+            Column::ThreadId => row.thread_id.to_string(),
+            Column::RecordId => row.record_id.to_string(),
+            Column::User => row.user_sid.clone().unwrap_or_else(|| "N/A".into()),
+            Column::TaskCategory | Column::Opcode | Column::Keywords => String::new(),
+        }
+    }
+
+    /// Text of a column that needs formatting.
+    pub fn formatted_text(self, f: &Formatted) -> Option<&str> {
+        match self {
+            Column::TaskCategory => Some(&f.task_category),
+            Column::User => Some(if f.user.is_empty() { "N/A" } else { &f.user }),
+            Column::Opcode => Some(&f.opcode),
+            Column::Keywords => Some(&f.keywords),
+            _ => None,
+        }
+    }
 }
 
 /// One node of the log tree shown on the left.

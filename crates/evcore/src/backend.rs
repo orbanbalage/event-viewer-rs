@@ -81,4 +81,28 @@ pub trait OpenLog: Send + Sync {
     fn refresh_count(&self) -> Option<u64> {
         self.count()
     }
+
+    /// Whether a row's `locator` is its position in this reader (so a second reader of the same log, opened a
+    /// moment later, may need its locators shifted). False for locators like record numbers.
+    fn locator_is_position(&self) -> bool {
+        true
+    }
+
+    /// Whether `read_page` can start at any position. If not (Analytic and Debug logs, `.etl` files, custom views),
+    /// the engine reads it once from the start, in order, and shows rows from its index.
+    fn seekable(&self) -> bool {
+        self.count().is_some()
+    }
+
+    /// Record IDs of the events that match an XPath expression or a `<QueryList>`, for a filter typed as XML.
+    fn matching_records(&self, query: &str) -> Result<Vec<u64>> {
+        let _ = query;
+        Err(Error::new("This log can't be filtered with an XML query."))
+    }
+
+    /// Saves the events that match `query` (all events if `None`) to an `.evtx` file.
+    fn export_evtx(&self, query: Option<&str>, target: &str) -> Result<()> {
+        let _ = (query, target);
+        Err(Error::new("This log can't be saved as .evtx."))
+    }
 }

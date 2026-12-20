@@ -51,14 +51,55 @@ fn err(e: windows::core::Error, context: &str) -> Error {
 
 pub struct ModernBackend {
     publishers: PublisherCache,
+    /// List Analytic and Debug logs too (View > Show Analytic and Debug Logs).
+    all_logs: bool,
 }
 
 impl ModernBackend {
     pub fn new() -> Self {
+        Self::with_all_logs(false)
+    }
+
+    pub fn with_all_logs(all_logs: bool) -> Self {
         ModernBackend {
             publishers: PublisherCache::default(),
+            all_logs,
         }
     }
+}
+
+/// How a log can be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// Admin and Operational channels and `.evtx`/`.evt` files: newest first, with a count and random access.
+    Seekable,
+    /// Analytic and Debug channels and `.etl` files: forward only, no count.
+    Forward,
+    /// A custom view's `<QueryList>`, possibly over many logs: no count; events are re-found by record ID.
+    Query,
+}
+
+/// What to pass to `EvtQuery`, kept so a query can be run again.
+struct QuerySpec {
+    path: Option<Wide>,
+    query: Wide,
+    flags: u32,
+}
+
+impl QuerySpec {
+    fn run(&self) -> std::result::Result<Handle, windows::core::Error> {
+        let path = self
+            .path
+            .as_ref()
+            .map(Wide::pcwstr)
+            .unwrap_or(PCWSTR::null());
+        // SAFETY: `path` (null or from `self.path`) and `self.query` are NUL-terminated and outlive the call.
+        unsafe { EvtQuery(None, path, self.query.pcwstr(), self.flags) }.map(Handle)
+    }
+}
+
+fn is_streamed_channel(kind: u32) -> bool {
+    kind == EvtChannelTypeAnalytic.0 as u32 || kind == EvtChannelTypeDebug.0 as u32
 }
 
 impl Default for ModernBackend {
@@ -77,43 +118,89 @@ impl Backend for ModernBackend {
     }
 
     fn open(&self, log: &LogId) -> Result<Box<dyn OpenLog>> {
-        let (path, query_flag, open_flag) = match log {
-            LogId::Channel(n) => (Wide::new(n), EvtQueryChannelPath.0, EvtOpenChannelPath.0),
-            LogId::File(p) => (Wide::new(p), EvtQueryFilePath.0, EvtOpenFilePath.0),
+        let (path, kind, query_flag, open_flag) = match log {
+            LogId::Channel(n) => {
+                let streamed = channel_config(n).is_some_and(|(_, k)| is_streamed_channel(k));
+                let kind = if streamed {
+                    Kind::Forward
+                } else {
+                    Kind::Seekable
+                };
+                (
+                    Some(Wide::new(n)),
+                    kind,
+                    EvtQueryChannelPath.0,
+                    EvtOpenChannelPath.0,
+                )
+            }
+            LogId::File(p) => {
+                let etl = p.to_ascii_lowercase().ends_with(".etl");
+                let kind = if etl { Kind::Forward } else { Kind::Seekable };
+                (
+                    Some(Wide::new(p)),
+                    kind,
+                    EvtQueryFilePath.0,
+                    EvtOpenFilePath.0,
+                )
+            }
+            LogId::Query { .. } => (None, Kind::Query, EvtQueryChannelPath.0, 0),
+        };
+        let query = match log {
+            LogId::Query { xml, .. } => Wide::new(xml),
+            _ => Wide::new("*"),
         };
         let context = format!("Opening {log}");
-        let flags = query_flag | EvtQueryReverseDirection.0 | EvtQueryTolerateQueryErrors.0;
-        let star = Wide::new("*");
-        // SAFETY: `path` and `star` are NUL-terminated wide strings that outlive the call.
-        let query = unsafe { EvtQuery(None, path.pcwstr(), star.pcwstr(), flags) }
-            .map_err(|e| err(e, &context))?;
-        // SAFETY: same as above: `path` and `star` outlive the call.
-        let lookup = unsafe { EvtQuery(None, path.pcwstr(), star.pcwstr(), flags) }
-            .map_err(|e| err(e, &context))?;
+        let direction = if kind == Kind::Forward {
+            EvtQueryForwardDirection.0
+        } else {
+            EvtQueryReverseDirection.0
+        };
+        let spec = QuerySpec {
+            path,
+            query,
+            flags: query_flag | direction | EvtQueryTolerateQueryErrors.0,
+        };
+        let open_err = |e: windows::core::Error| {
+            let mut error = err(e, &context);
+            if kind == Kind::Forward && matches!(log, LogId::Channel(_)) {
+                error.message.push_str(
+                    " Analytic and Debug logs can only be read while they are disabled: turn off \"Enable logging\" \
+                     in Log Properties first.",
+                );
+            }
+            error
+        };
+        let query = spec.run().map_err(open_err)?;
+        let lookup = spec.run().map_err(open_err)?;
         // SAFETY: no value paths are passed, so there are no pointers to keep valid.
         let render = unsafe { EvtCreateRenderContext(None, EvtRenderContextSystem.0) }
             .map_err(|e| err(e, &context))?;
-        let count = log_count(&path, open_flag);
+        let count = match (&spec.path, kind) {
+            (Some(p), Kind::Seekable) => log_count(p, open_flag),
+            _ => None,
+        };
         Ok(Box::new(ModernLog {
-            path,
+            spec,
+            kind,
             open_flag,
             id: log.clone(),
             count,
             query: Mutex::new(Cursor {
-                handle: Handle(query),
+                handle: query,
                 next: 0,
             }),
             lookup: Mutex::new(Cursor {
-                handle: Handle(lookup),
+                handle: lookup,
                 next: 0,
             }),
+            by_channel: Mutex::new(HashMap::new()),
             render: Handle(render),
             publishers: self.publishers.clone(),
         }))
     }
 
     fn enumerate(&self) -> Result<LogNode> {
-        enumerate_channels()
+        enumerate_channels(self.all_logs)
     }
 }
 
@@ -164,28 +251,57 @@ impl Cursor {
         Ok(())
     }
 
+    /// Positions the cursor at `pos` by reading forward, for logs that can't seek. Starts the query again if `pos`
+    /// is behind the cursor.
+    fn forward_to(
+        &mut self,
+        pos: u64,
+        spec: &QuerySpec,
+    ) -> std::result::Result<(), windows::core::Error> {
+        if pos < self.next {
+            self.handle = spec.run()?;
+            self.next = 0;
+        }
+        while self.next < pos {
+            let skip = (pos - self.next).min(1024) as u32;
+            if self.next(skip)?.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Reads up to `len` event handles.
     fn next(&mut self, len: u32) -> std::result::Result<Vec<Handle>, windows::core::Error> {
-        let mut raw = vec![0isize; len as usize];
-        let mut returned = 0u32;
-        // SAFETY: `raw` is a writable slice of `len` handle slots (the windows crate passes its length), and
-        // `returned` is a valid out-pointer.
-        let r = unsafe { EvtNext(self.handle.0, &mut raw, u32::MAX, 0, &mut returned) };
-        match r {
-            Ok(()) => {}
-            Err(e) if win32_code(&e) == ERROR_NO_MORE_ITEMS => returned = 0,
-            Err(e) => return Err(e),
-        }
-        self.next += returned as u64;
-        Ok(raw[..returned as usize]
-            .iter()
-            .map(|&h| Handle(EVT_HANDLE(h)))
-            .collect())
+        let events = next_events(&self.handle, len)?;
+        self.next += events.len() as u64;
+        Ok(events)
     }
 }
 
+/// Reads up to `len` event handles from a query.
+fn next_events(query: &Handle, len: u32) -> std::result::Result<Vec<Handle>, windows::core::Error> {
+    let mut raw = vec![0isize; len as usize];
+    let mut returned = 0u32;
+    // SAFETY: `raw` is a writable slice of `len` handle slots (the windows crate passes its length), and
+    // `returned` is a valid out-pointer.
+    let r = unsafe { EvtNext(query.0, &mut raw, u32::MAX, 0, &mut returned) };
+    match r {
+        Ok(()) => {}
+        Err(e) if win32_code(&e) == ERROR_NO_MORE_ITEMS => returned = 0,
+        Err(e) => return Err(e),
+    }
+    // Never trust the count beyond the slots we gave it.
+    let returned = (returned as usize).min(raw.len());
+    Ok(raw[..returned]
+        .iter()
+        .map(|&h| Handle(EVT_HANDLE(h)))
+        .collect())
+}
+
 struct ModernLog {
-    path: Wide,
+    spec: QuerySpec,
+    kind: Kind,
     open_flag: u32,
     id: LogId,
     count: Option<u64>,
@@ -193,22 +309,100 @@ struct ModernLog {
     query: Mutex<Cursor>,
     /// Used to re-find single events for formatting and details, so it doesn't disturb paging.
     lookup: Mutex<Cursor>,
+    /// For custom views: one query per channel, to re-find events by record ID.
+    by_channel: Mutex<HashMap<String, Handle>>,
     render: Handle,
     publishers: PublisherCache,
 }
 
 impl ModernLog {
     fn with_event<R>(&self, row: &RowData, f: impl FnOnce(&Handle) -> Result<R>) -> Result<R> {
+        if self.kind == Kind::Query {
+            let event = self.find_record(&row.channel, row.record_id)?;
+            return f(&event);
+        }
         let mut cursor = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
-        cursor
-            .seek(row.locator)
-            .map_err(|e| err(e, "Finding the event"))?;
+        let positioned = if self.kind == Kind::Seekable {
+            cursor.seek(row.locator)
+        } else {
+            cursor.forward_to(row.locator, &self.spec)
+        };
+        positioned.map_err(|e| err(e, "Finding the event"))?;
         let events = cursor.next(1).map_err(|e| err(e, "Reading the event"))?;
         let event = events
-            .first()
+            .into_iter()
+            .next()
             .ok_or_else(|| Error::new("The event is no longer in the log."))?;
-        f(event)
+        f(&event)
     }
+
+    /// Finds an event in a channel by record ID: seeks to a bookmark, or failing that, queries for the ID.
+    fn find_record(&self, channel: &str, record_id: u64) -> Result<Handle> {
+        let not_found = || Error::new("The event is no longer in the log.");
+        let bookmark = Wide::new(&format!(
+            "<BookmarkList><Bookmark Channel='{}' RecordId='{record_id}' IsCurrent='true'/></BookmarkList>",
+            crate::filter::xml_escape(channel).replace('\'', "&apos;")
+        ));
+        let mut queries = self.by_channel.lock().unwrap_or_else(|e| e.into_inner());
+        if !queries.contains_key(channel) {
+            let spec = QuerySpec {
+                path: Some(Wide::new(channel)),
+                query: Wide::new("*"),
+                flags: EvtQueryChannelPath.0 | EvtQueryForwardDirection.0,
+            };
+            if let Ok(q) = spec.run() {
+                queries.insert(channel.to_string(), q);
+            }
+        }
+        if let Some(q) = queries.get(channel) {
+            // SAFETY: `bookmark` is NUL-terminated and outlives the call; the bookmark handle is owned by `bm`, and
+            // `q` is a live query handle used only under the `by_channel` lock.
+            let found = unsafe {
+                EvtCreateBookmark(bookmark.pcwstr())
+                    .map(Handle)
+                    .and_then(|bm| {
+                        EvtSeek(
+                            q.0,
+                            0,
+                            Some(bm.0),
+                            None,
+                            EvtSeekRelativeToBookmark.0 | EvtSeekStrict.0,
+                        )
+                    })
+            };
+            if found.is_ok()
+                && let Ok(mut events) = next_events(q, 1)
+                && let Some(e) = events.pop()
+            {
+                return Ok(e);
+            }
+        }
+        drop(queries);
+        let spec = QuerySpec {
+            path: Some(Wide::new(channel)),
+            query: Wide::new(&format!("*[System[EventRecordID={record_id}]]")),
+            flags: EvtQueryChannelPath.0 | EvtQueryForwardDirection.0,
+        };
+        let mut cursor = Cursor {
+            handle: spec.run().map_err(|e| err(e, "Finding the event"))?,
+            next: 0,
+        };
+        cursor
+            .next(1)
+            .map_err(|e| err(e, "Reading the event"))?
+            .pop()
+            .ok_or_else(not_found)
+    }
+}
+
+/// Owned wide string list for a render context.
+fn record_id_context() -> Result<Handle> {
+    let path = Wide::new("Event/System/EventRecordID");
+    let paths = [path.pcwstr()];
+    // SAFETY: `paths` holds one NUL-terminated string that outlives the call; the context copies it.
+    unsafe { EvtCreateRenderContext(Some(&paths), EvtRenderContextValues.0) }
+        .map(Handle)
+        .map_err(|e| err(e, "Preparing the query"))
 }
 
 impl OpenLog for ModernLog {
@@ -219,7 +413,12 @@ impl OpenLog for ModernLog {
     fn read_page(&self, first: u64, len: u32) -> Result<Vec<RowData>> {
         let events = {
             let mut cursor = self.query.lock().unwrap_or_else(|e| e.into_inner());
-            match cursor.seek(first) {
+            let positioned = if self.kind == Kind::Seekable {
+                cursor.seek(first)
+            } else {
+                cursor.forward_to(first, &self.spec)
+            };
+            match positioned {
                 Ok(()) => {}
                 // Seeking past the end (the log shrank) returns an empty page.
                 Err(_) if self.count.is_some_and(|c| first >= c) => return Ok(Vec::new()),
@@ -233,8 +432,70 @@ impl OpenLog for ModernLog {
         events
             .iter()
             .enumerate()
-            .map(|(i, ev)| buf.system_row(&self.render, ev, first + i as u64))
+            .map(|(i, ev)| {
+                let mut row = buf.system_row(&self.render, ev, first + i as u64)?;
+                if self.kind == Kind::Query {
+                    row.locator = row.record_id;
+                }
+                Ok(row)
+            })
             .collect()
+    }
+
+    fn locator_is_position(&self) -> bool {
+        self.kind != Kind::Query
+    }
+
+    fn seekable(&self) -> bool {
+        self.kind == Kind::Seekable && self.count.is_some()
+    }
+
+    fn matching_records(&self, query: &str) -> Result<Vec<u64>> {
+        let structured = query.trim_start().starts_with('<');
+        let spec = QuerySpec {
+            path: if structured {
+                None
+            } else {
+                self.spec.path.clone()
+            },
+            query: Wide::new(query),
+            flags: (self.spec.flags & !EvtQueryReverseDirection.0) | EvtQueryForwardDirection.0,
+        };
+        let context = "Running the XML filter";
+        let mut cursor = Cursor {
+            handle: spec.run().map_err(|e| err(e, context))?,
+            next: 0,
+        };
+        let render = record_id_context()?;
+        let mut buf = RenderBuffer::default();
+        let mut out = Vec::new();
+        loop {
+            let events = cursor.next(1024).map_err(|e| err(e, context))?;
+            if events.is_empty() {
+                break;
+            }
+            for ev in &events {
+                if let Some(id) = buf.first_u64(&render, ev) {
+                    out.push(id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn export_evtx(&self, query: Option<&str>, target: &str) -> Result<()> {
+        let (path, flag, default_query) = match &self.id {
+            LogId::Channel(c) => (Some(c.as_str()), EvtExportLogChannelPath.0, "*"),
+            LogId::File(f) => (Some(f.as_str()), EvtExportLogFilePath.0, "*"),
+            LogId::Query { xml, .. } => (None, EvtExportLogChannelPath.0, xml.as_str()),
+        };
+        let query = query.unwrap_or(default_query);
+        let path = if query.trim_start().starts_with('<') {
+            None
+        } else {
+            path
+        };
+        export_log(path, flag, query, target)
     }
 
     fn format(&self, row: &RowData) -> Result<Formatted> {
@@ -254,6 +515,12 @@ impl OpenLog for ModernLog {
                     .as_deref()
                     .map(crate::account::account_name)
                     .unwrap_or_default(),
+                opcode: self
+                    .publishers
+                    .opcode_name(&row.provider, row.opcode, event),
+                keywords: self
+                    .publishers
+                    .keyword_names(&row.provider, row.keywords, event),
             })
         })
     }
@@ -263,7 +530,10 @@ impl OpenLog for ModernLog {
     }
 
     fn refresh_count(&self) -> Option<u64> {
-        log_count(&self.path, self.open_flag).or(self.count)
+        match (&self.spec.path, self.kind) {
+            (Some(p), Kind::Seekable) => log_count(p, self.open_flag).or(self.count),
+            _ => self.count,
+        }
     }
 }
 
@@ -398,6 +668,8 @@ struct PublisherState {
     /// `None` = we tried and the provider has no metadata; don't try again.
     metadata: HashMap<String, Option<std::sync::Arc<Handle>>>,
     tasks: HashMap<(String, u16), String>,
+    opcodes: HashMap<(String, u8), String>,
+    keywords: HashMap<(String, u64), String>,
 }
 
 const MAX_PUBLISHERS: usize = 256;
@@ -467,6 +739,360 @@ impl PublisherCache {
     }
 }
 
+impl PublisherCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PublisherState> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Opcode name (`Info`, `Start`), cached per (provider, opcode).
+    fn opcode_name(&self, provider: &str, opcode: u8, event: &Handle) -> String {
+        let key = (provider.to_string(), opcode);
+        if let Some(n) = self.lock().opcodes.get(&key) {
+            return n.clone();
+        }
+        let name = self
+            .with_metadata(provider, |m| {
+                format_message(m, event, EvtFormatMessageOpcode.0)
+            })
+            .and_then(|r| r.ok())
+            .map(|n| n.trim().to_string())
+            .unwrap_or_default();
+        let name = if name.is_empty() && opcode == 0 {
+            "Info".to_string()
+        } else {
+            name
+        };
+        self.lock().opcodes.insert(key, name.clone());
+        name
+    }
+
+    /// Keyword names joined with commas, cached per (provider, keywords).
+    fn keyword_names(&self, provider: &str, keywords: u64, event: &Handle) -> String {
+        let key = (provider.to_string(), keywords);
+        if let Some(n) = self.lock().keywords.get(&key) {
+            return n.clone();
+        }
+        let mut names: Vec<String> = self
+            .with_metadata(provider, |m| {
+                format_message_multi(m, event, EvtFormatMessageKeyword.0)
+            })
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+        if names.is_empty() {
+            // Providers without metadata: name the standard bits ourselves, as the built-in viewer does.
+            names = crate::filter::STANDARD_KEYWORDS
+                .iter()
+                .filter(|(_, bit)| keywords & bit != 0)
+                .map(|(n, _)| n.to_string())
+                .collect();
+        }
+        let joined = names.join(",");
+        self.lock().keywords.insert(key, joined.clone());
+        joined
+    }
+}
+
+/// Like `format_message`, for flags that return a list of NUL-separated strings (keywords).
+fn format_message_multi(
+    metadata: Option<&Handle>,
+    event: &Handle,
+    flags: u32,
+) -> Result<Vec<String>> {
+    // SAFETY: as in `format_message`: live handles, and a buffer passed as a slice with its length.
+    unsafe {
+        let meta = metadata.map(|m| m.0);
+        let mut used = 0u32;
+        match EvtFormatMessage(meta, Some(event.0), 0, None, flags, None, &mut used) {
+            Ok(()) => return Ok(Vec::new()),
+            Err(e) if win32_code(&e) == ERROR_INSUFFICIENT_BUFFER => {}
+            Err(e) => return Err(err(e, "Formatting keywords")),
+        }
+        let mut buf = vec![0u16; used as usize + 1];
+        EvtFormatMessage(
+            meta,
+            Some(event.0),
+            0,
+            None,
+            flags,
+            Some(&mut buf),
+            &mut used,
+        )
+        .map_err(|e| err(e, "Formatting keywords"))?;
+        let used = (used as usize).min(buf.len());
+        Ok(buf[..used]
+            .split(|&c| c == 0)
+            .filter(|s| !s.is_empty())
+            .map(String::from_utf16_lossy)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect())
+    }
+}
+
+/// Saves events to an `.evtx` file with `EvtExportLog`. `path` is `None` for a `<QueryList>` query.
+pub fn export_log(path: Option<&str>, flag: u32, query: &str, target: &str) -> Result<()> {
+    let path = path.map(Wide::new);
+    let query = Wide::new(query);
+    let target_w = Wide::new(target);
+    // EvtExportLog refuses to overwrite on older Windows; the Save dialog already asked.
+    let _ = std::fs::remove_file(target);
+    // SAFETY: every string is NUL-terminated and outlives the call; a missing path is passed as null.
+    unsafe {
+        EvtExportLog(
+            None,
+            path.as_ref().map(Wide::pcwstr).unwrap_or(PCWSTR::null()),
+            query.pcwstr(),
+            target_w.pcwstr(),
+            flag | EvtExportLogTolerateQueryErrors.0,
+        )
+    }
+    .map_err(|e| err(e, &format!("Saving to {target}")))
+}
+
+/// Clears a channel, saving it to `backup` first if given. Needs administrator rights.
+pub fn clear_log(channel: &str, backup: Option<&str>) -> Result<()> {
+    let c = Wide::new(channel);
+    let b = backup.map(Wide::new);
+    if let Some(path) = backup {
+        let _ = std::fs::remove_file(path);
+    }
+    // SAFETY: both strings are NUL-terminated and outlive the call; no backup is passed as null.
+    unsafe {
+        EvtClearLog(
+            None,
+            c.pcwstr(),
+            b.as_ref().map(Wide::pcwstr).unwrap_or(PCWSTR::null()),
+            0,
+        )
+    }
+    .map_err(|e| err(e, &format!("Clearing {channel}")))
+}
+
+/// What the log does when it reaches its maximum size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retention {
+    /// Overwrite events as needed (oldest events first).
+    Overwrite,
+    /// Archive the log when full, do not overwrite events.
+    Archive,
+    /// Do not overwrite events (clear logs manually).
+    DoNotOverwrite,
+}
+
+/// The Log Properties dialog's fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogProperties {
+    pub name: String,
+    pub file_path: String,
+    pub size: Option<u64>,
+    pub created: Option<u64>,
+    pub modified: Option<u64>,
+    pub accessed: Option<u64>,
+    pub records: Option<u64>,
+    pub enabled: bool,
+    /// Maximum size in bytes.
+    pub max_size: u64,
+    pub retention: Retention,
+    /// "Admin", "Operational", "Analytic" or "Debug".
+    pub kind: &'static str,
+}
+
+/// A channel config value, copied out of its buffer.
+enum ConfigValue {
+    Bool(bool),
+    U64(u64),
+    Str(String),
+}
+
+fn config_value(cfg: &Handle, id: EVT_CHANNEL_CONFIG_PROPERTY_ID) -> Option<ConfigValue> {
+    let mut buf = vec![0u64; 64];
+    // SAFETY: `cfg` is a live config handle. The buffer is 8-byte aligned, its byte size is passed, and it is
+    // regrown to the size the API asks for. The variant is read while `buf` is alive, and a string is copied out
+    // before `buf` goes away. The type tag picks which union field is read.
+    unsafe {
+        let mut used = 0u32;
+        let mut r = EvtGetChannelConfigProperty(
+            cfg.0,
+            id,
+            0,
+            (buf.len() * 8) as u32,
+            Some(buf.as_mut_ptr().cast()),
+            &mut used,
+        );
+        if let Err(e) = &r
+            && win32_code(e) == ERROR_INSUFFICIENT_BUFFER
+        {
+            buf.resize((used as usize).div_ceil(8) + 1, 0);
+            r = EvtGetChannelConfigProperty(
+                cfg.0,
+                id,
+                0,
+                (buf.len() * 8) as u32,
+                Some(buf.as_mut_ptr().cast()),
+                &mut used,
+            );
+        }
+        r.ok()?;
+        let v = &*buf.as_ptr().cast::<EVT_VARIANT>();
+        let t = var_type(v);
+        if t == EvtVarTypeBoolean.0 {
+            Some(ConfigValue::Bool(v.Anonymous.BooleanVal.as_bool()))
+        } else if t == EvtVarTypeString.0 {
+            Some(ConfigValue::Str(var_string(v)))
+        } else {
+            Some(ConfigValue::U64(var_u64(v)))
+        }
+    }
+}
+
+fn open_config(channel: &str) -> Result<Handle> {
+    let wide = Wide::new(channel);
+    // SAFETY: `wide` is NUL-terminated and outlives the call.
+    unsafe { EvtOpenChannelConfig(None, wide.pcwstr(), 0) }
+        .map(Handle)
+        .map_err(|e| err(e, &format!("Reading the settings of {channel}")))
+}
+
+fn log_info(log: &Handle, id: EVT_LOG_PROPERTY_ID) -> Option<u64> {
+    let mut value = EVT_VARIANT::default();
+    let mut used = 0u32;
+    // SAFETY: `log` is a live log handle; `value` is an aligned EVT_VARIANT whose size is passed. Only integer
+    // fields are read.
+    unsafe {
+        EvtGetLogInfo(
+            log.0,
+            id,
+            std::mem::size_of::<EVT_VARIANT>() as u32,
+            Some(&mut value),
+            &mut used,
+        )
+        .ok()?;
+    }
+    Some(var_u64(&value))
+}
+
+/// Reads the Log Properties for a channel. Runs on a worker thread.
+pub fn log_properties(channel: &str) -> Result<LogProperties> {
+    let cfg = open_config(channel)?;
+    let get_bool = |id| match config_value(&cfg, id) {
+        Some(ConfigValue::Bool(b)) => b,
+        _ => false,
+    };
+    let get_u64 = |id| match config_value(&cfg, id) {
+        Some(ConfigValue::U64(n)) => n,
+        _ => 0,
+    };
+    let file_path = match config_value(&cfg, EvtChannelLoggingConfigLogFilePath) {
+        Some(ConfigValue::Str(s)) => expand_env(&s),
+        _ => String::new(),
+    };
+    let retention = match (
+        get_bool(EvtChannelLoggingConfigRetention),
+        get_bool(EvtChannelLoggingConfigAutoBackup),
+    ) {
+        (false, _) => Retention::Overwrite,
+        (true, true) => Retention::Archive,
+        (true, false) => Retention::DoNotOverwrite,
+    };
+    let kind = match get_u64(EvtChannelConfigType) as i32 {
+        k if k == EvtChannelTypeAdmin.0 => "Admin",
+        k if k == EvtChannelTypeOperational.0 => "Operational",
+        k if k == EvtChannelTypeAnalytic.0 => "Analytic",
+        _ => "Debug",
+    };
+    let wide = Wide::new(channel);
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the handle is owned by `log`.
+    let log = unsafe { EvtOpenLog(None, wide.pcwstr(), EvtOpenChannelPath.0) }
+        .ok()
+        .map(Handle);
+    let info = |id| log.as_ref().and_then(|l| log_info(l, id));
+    Ok(LogProperties {
+        name: channel.to_string(),
+        file_path,
+        size: info(EvtLogFileSize),
+        created: info(EvtLogCreationTime),
+        modified: info(EvtLogLastWriteTime),
+        accessed: info(EvtLogLastAccessTime),
+        records: info(EvtLogNumberOfLogRecords),
+        enabled: get_bool(EvtChannelConfigEnabled),
+        max_size: get_u64(EvtChannelLoggingConfigMaxSize),
+        retention,
+        kind,
+    })
+}
+
+/// Saves Log Properties. Needs administrator rights.
+pub fn save_log_properties(
+    channel: &str,
+    enabled: bool,
+    max_size: u64,
+    retention: Retention,
+) -> Result<()> {
+    let cfg = open_config(channel)?;
+    let context = format!("Saving the settings of {channel}");
+    let boolean = |b: bool| EVT_VARIANT {
+        Anonymous: EVT_VARIANT_0 {
+            BooleanVal: b.into(),
+        },
+        Count: 0,
+        Type: EvtVarTypeBoolean.0 as u32,
+    };
+    let (keep, backup) = match retention {
+        Retention::Overwrite => (false, false),
+        Retention::Archive => (true, true),
+        Retention::DoNotOverwrite => (true, false),
+    };
+    let values = [
+        (
+            EvtChannelLoggingConfigMaxSize,
+            EVT_VARIANT {
+                Anonymous: EVT_VARIANT_0 {
+                    UInt64Val: max_size,
+                },
+                Count: 0,
+                Type: EvtVarTypeUInt64.0 as u32,
+            },
+        ),
+        (EvtChannelLoggingConfigRetention, boolean(keep)),
+        (EvtChannelLoggingConfigAutoBackup, boolean(backup)),
+        (EvtChannelConfigEnabled, boolean(enabled)),
+    ];
+    for (id, value) in values {
+        // SAFETY: `cfg` is a live config handle and `value` is a local EVT_VARIANT of the type the property takes,
+        // holding no pointers.
+        unsafe { EvtSetChannelConfigProperty(cfg.0, id, 0, &value) }
+            .map_err(|e| err(e, &context))?;
+    }
+    // SAFETY: `cfg` is a live config handle.
+    unsafe { EvtSaveChannelConfig(cfg.0, 0) }.map_err(|e| err(e, &context))
+}
+
+fn expand_env(s: &str) -> String {
+    let w = Wide::new(s);
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: `w` is NUL-terminated; the output buffer is passed as a slice with its length.
+    let n = unsafe {
+        windows::Win32::System::Environment::ExpandEnvironmentStringsW(w.pcwstr(), Some(&mut buf))
+    };
+    if n == 0 || n as usize > buf.len() {
+        return s.to_string();
+    }
+    from_wide(&buf)
+}
+
+/// Names of every Admin channel, for the built-in "Administrative Events" view.
+pub fn admin_channels() -> Vec<String> {
+    let mut out = Vec::new();
+    let _ = for_each_channel(|name| {
+        if let Some((_, kind)) = channel_config(name)
+            && kind == EvtChannelTypeAdmin.0 as u32
+        {
+            out.push(name.to_string());
+        }
+    });
+    out
+}
+
 /// Reusable buffer for rendering system properties.
 #[derive(Default)]
 struct RenderBuffer {
@@ -474,6 +1100,33 @@ struct RenderBuffer {
 }
 
 impl RenderBuffer {
+    /// The first rendered value as an integer (for a one-value render context).
+    fn first_u64(&mut self, ctx: &Handle, event: &Handle) -> Option<u64> {
+        if self.buf.is_empty() {
+            self.buf.resize(16, 0);
+        }
+        // SAFETY: `ctx` and `event` are live handles; the byte length passed matches `self.buf`, which is 8-byte
+        // aligned. Only one variant is read, after checking the API wrote at least one, and only integer fields.
+        unsafe {
+            let mut used = 0u32;
+            let mut count = 0u32;
+            EvtRender(
+                Some(ctx.0),
+                event.0,
+                EvtRenderEventValues.0,
+                (self.buf.len() * 8) as u32,
+                Some(self.buf.as_mut_ptr().cast()),
+                &mut used,
+                &mut count,
+            )
+            .ok()?;
+            if count == 0 {
+                return None;
+            }
+            Some(var_u64(&*self.buf.as_ptr().cast::<EVT_VARIANT>()))
+        }
+    }
+
     fn system_row(&mut self, ctx: &Handle, event: &Handle, position: u64) -> Result<RowData> {
         // SAFETY: `ctx` and `event` are live handles, and the byte length passed matches `self.buf`. A Vec<u64> is
         // 8-byte aligned, as EVT_VARIANT requires. EvtRender writes `count` variants at the start of the buffer,
@@ -535,6 +1188,11 @@ impl RenderBuffer {
                     .map(|v| var_string(v))
                     .unwrap_or_default(),
                 user_sid: get(EvtSystemUserID).and_then(|v| var_sid(v)),
+                process_id: get(EvtSystemProcessID).map(var_u64).unwrap_or(0) as u32,
+                thread_id: get(EvtSystemThreadID).map(var_u64).unwrap_or(0) as u32,
+                channel: get(EvtSystemChannel)
+                    .map(|v| var_string(v))
+                    .unwrap_or_default(),
                 locator: position,
             })
         }
@@ -613,14 +1271,8 @@ pub(crate) unsafe fn sid_to_string(sid: PSID) -> Option<String> {
     }
 }
 
-/// Builds the log tree: "Windows Logs" and "Applications and Services Logs", like the built-in viewer.
-/// Analytic and Debug channels are hidden, matching its default.
-fn enumerate_channels() -> Result<LogNode> {
-    let mut root = LogNode::folder("Event Viewer (Local)");
-    let mut windows_logs = LogNode::folder("Windows Logs");
-    let mut services = LogNode::folder("Applications and Services Logs");
-    let mut found: HashMap<String, bool> = HashMap::new();
-
+/// Calls `f` with every channel name.
+fn for_each_channel(mut f: impl FnMut(&str)) -> Result<()> {
     // SAFETY: the enumeration handle is owned by `channels`. `buf` is passed as a slice with its length, and
     // EvtNextChannelPath NUL-terminates what it writes.
     unsafe {
@@ -637,16 +1289,29 @@ fn enumerate_channels() -> Result<LogNode> {
                 }
                 Err(e) => return Err(err(e, "Listing logs")),
             }
-            let name = from_wide(&buf);
-            let Some((enabled, kind)) = channel_config(&name) else {
-                continue;
-            };
-            if kind == EvtChannelTypeAnalytic.0 as u32 || kind == EvtChannelTypeDebug.0 as u32 {
-                continue;
-            }
-            found.insert(name, enabled);
+            f(&from_wide(&buf));
         }
     }
+    Ok(())
+}
+
+/// Builds the log tree: "Windows Logs" and "Applications and Services Logs", like the built-in viewer.
+/// Analytic and Debug channels are listed only with `all` (View > Show Analytic and Debug Logs), as there.
+fn enumerate_channels(all: bool) -> Result<LogNode> {
+    let mut root = LogNode::folder("Event Viewer (Local)");
+    let mut windows_logs = LogNode::folder("Windows Logs");
+    let mut services = LogNode::folder("Applications and Services Logs");
+    let mut found: HashMap<String, bool> = HashMap::new();
+
+    for_each_channel(|name| {
+        let Some((enabled, kind)) = channel_config(name) else {
+            return;
+        };
+        if !all && is_streamed_channel(kind) {
+            return;
+        }
+        found.insert(name.to_string(), enabled);
+    })?;
 
     for (channel, label) in WINDOWS_LOGS {
         if let Some(&enabled) = found.get(*channel) {
