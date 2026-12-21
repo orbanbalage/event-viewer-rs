@@ -34,7 +34,11 @@ param(
     [int]$HangMs = 2000,
     [switch]$Strict,
     # Skip the steps that change machine state (clear log, log size, restart as administrator).
-    [switch]$Safe
+    [switch]$Safe,
+    # Run only the sections whose name matches this regular expression, e.g. 'scenarios|custom views'.
+    [string]$Only = '',
+    # Leave out the menu walks (most of the running time), for working on one section.
+    [switch]$SkipMenuWalk
 )
 
 $ErrorActionPreference = 'Stop'
@@ -111,8 +115,14 @@ trap {
     exit 1
 }
 
+function Enter-Section {
+    if ($Only -and $script:currentArea -notmatch $Only) { throw 'section skipped' }
+    Log "=== $($script:currentArea)"
+}
+
 # A step that throws is reported, and the walk goes on with the next section.
 function Section-Failed($err) {
+    if ($err.Exception.Message -eq 'section skipped') { return }
     $s = Shot "stopped-$($script:currentArea)"
     Finding fail ("The '{0}' section stopped: {1} (line {2})" -f $script:currentArea, $err.Exception.Message, $err.InvocationInfo.ScriptLineNumber) $s
     try {
@@ -195,7 +205,9 @@ function Alive { return $script:proc -and -not $script:proc.HasExited -and [W]::
 
 function Status { if (-not (Alive)) { return '' }; return ((0..([math]::Max(0, [W]::StatusParts($script:status) - 1))) | ForEach-Object { [W]::StatusPart($script:status, $_) }) -join ' | ' }
 function Row([int]$i) { $n = [W]::HeaderCount($script:header); return ((0..($n - 1)) | ForEach-Object { [W]::ItemText($script:list, $i, $_) }) -join ' | ' }
-function Busy { $s = Status; return $s -match 'Loading|Reading|Listing|Waiting|Saving|Searching|Clearing|Opening' }
+$script:stuckStatus = ''
+# Work in progress always ends with an ellipsis in the status bar.
+function Busy { $s = Status; if ($s -eq $script:stuckStatus) { return $false }; return $s.IndexOf([char]0x2026) -ge 0 }
 
 function Wait-Rows([double]$Seconds = 30) {
     return Wait-Until { (Alive) -and [W]::ListCount($script:list) -gt 0 -and (Row 0) -match '\d' -and (Row 0) -notmatch 'Loading' } $Seconds
@@ -203,7 +215,11 @@ function Wait-Rows([double]$Seconds = 30) {
 
 function Wait-Quiet([double]$Seconds = 20) {
     Start-Sleep -Milliseconds 250
-    return Wait-Until { -not (Busy) } $Seconds 200
+    if (Wait-Until { -not (Busy) } $Seconds 200) { return $true }
+    # Say so once, then stop waiting for this text.
+    $script:stuckStatus = Status
+    Finding glitch "The status bar kept saying '$($script:stuckStatus)' for $Seconds s after the work should have ended" (Shot 'status-stuck')
+    return $false
 }
 
 # Crash, panic dialog, crash log and hang watch, run after every action.
@@ -250,6 +266,7 @@ function Kind($h) {
     $title = [W]::GetText($h)
     if ([W]::ClassName($h) -ne '#32770') { return 'other' }
     $kids = [W]::Children($h)
+    if ($title -eq 'Confirm Save As') { return 'confirm' }
     if ($kids | Where-Object { [W]::ClassName($_) -eq 'DirectUIHWND' -or [W]::ClassName($_) -eq 'DUIViewWndClassName' }) { return 'file' }
     if ($knownDialogs -contains $title -and $kids.Count -gt 5) { return 'dialog' }
     return 'message'
@@ -287,8 +304,15 @@ function Answer($h, [int[]]$Prefer = @(2, 7, 1)) {
     }
 }
 
+# The "replace it?" question is a task dialog: no button windows, and it ignores WM_CLOSE. 6 is Yes, 7 is No.
+function Answer-Confirm($h, [int]$button) {
+    [W]::PostMessage($h, 0x0466, [IntPtr]$button, [IntPtr]::Zero) | Out-Null   # TDM_CLICK_BUTTON
+    Wait-Until { -not [W]::IsWindow($h) } 3 | Out-Null
+}
+
 function Close-Window($h) {
     if (-not [W]::IsWindow($h)) { return }
+    if ((Kind $h) -eq 'confirm') { Answer-Confirm $h 7; return }
     [W]::PostMessage($h, 0x0111, [IntPtr]2, [IntPtr]::Zero) | Out-Null   # IDCANCEL
     if (-not (Wait-Until { -not [W]::IsWindow($h) } 3)) {
         [W]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
@@ -318,6 +342,7 @@ function Handle-Popups($what, [int[]]$Prefer = @(2, 7, 1), [scriptblock]$Reopen 
                     $seen += "message '$title': $text"
                     Answer $h $Prefer
                 }
+                'confirm' { $seen += "question '$title'"; Answer-Confirm $h 7 }
                 'file' {
                     Shot "file-$title" $h | Out-Null
                     $seen += "file dialog '$title'"
@@ -627,6 +652,8 @@ function Explore-Dialog($dlg, $title, [scriptblock]$Reopen) {
             if ($clicked.ContainsKey($key) -or -not [W]::IsWindowEnabled($k)) { continue }
             if ($cls -eq 'Static' -or ($cls -eq 'Button' -and $kind -eq 7)) { continue }
             if ($cls -eq 'Button' -and $id -in 1, 2) { continue }   # OK / Cancel: below
+            # Clicking the ticked radio button changes nothing; the second pass clicks it once another one is ticked.
+            if ($cls -eq 'Button' -and $kind -in 4, 9 -and [W]::Checked($k) -eq 1) { continue }
             $clicked[$key] = $true
             $label = Describe $k
             # Find the label to the left of a field, for messages and sample text.
@@ -727,6 +754,8 @@ function Explore-Dialog($dlg, $title, [scriptblock]$Reopen) {
 # Menus
 
 function Menu-Model($bar) {
+    # The app greys its items when a menu is about to open, so ask for that before reading them.
+    if ($bar -eq $script:menu) { [W]::SendMessage($script:main, 0x0117, $bar, [IntPtr]::Zero) | Out-Null }   # WM_INITMENUPOPUP
     $items = @()
     for ($t = 0; $t -lt [W]::GetMenuItemCount($bar); $t++) {
         $sub = [W]::GetSubMenu($bar, $t)
@@ -827,6 +856,8 @@ function Try-Command($label, [scriptblock]$Action, [int[]]$Prefer = @(2, 7, 1), 
     $before = Main-State
     & $Action
     Start-Sleep -Milliseconds 600
+    # The first file dialog on a fresh machine takes a while to load.
+    if ($Raw -match '\.\.\.') { Wait-Until { @(Popups).Count } 10 | Out-Null }
     $popped = @(Handle-Popups $label $Prefer $Reopen)
     Wait-Quiet 15 | Out-Null
     Watch $label
@@ -837,8 +868,8 @@ function Try-Command($label, [scriptblock]$Action, [int[]]$Prefer = @(2, 7, 1), 
     if ($changes.Count) { $effect += "changed: $($changes -join ', ')" }
     # Windows UX: "..." means the command asks for more input before it acts.
     if ($Raw -match '\.\.\.') {
-        if (-not ($popped | Where-Object { $_ -match 'dialog' })) { Finding polish "'$label' ends with '...' but opened no dialog" }
-    } elseif ($Raw -and ($popped | Where-Object { $_ -match "dialog '(Filter Current Log|Custom View|Find|Add/Remove Columns)'|file dialog" })) {
+        if (-not ($popped | Where-Object { $_ -match 'dialog|message' })) { Finding polish "'$label' ends with '...' but opened no dialog" }
+    } elseif ($Raw -and $Raw -notmatch 'Find &Next' -and ($popped | Where-Object { $_ -match "dialog '(Filter Current Log|Custom View|Find|Add/Remove Columns)'|file dialog" })) {
         Finding polish "'$label' opens a dialog that asks for input, but has no '...'"
     }
     return [pscustomobject]@{ effect = $effect; popped = $popped; changes = $changes }
@@ -848,6 +879,7 @@ $script:statusUsed = @{}
 $script:menuSeen = @{}   # id -> @{ name; enabled count; effect count }
 
 function Walk-Menus($state, [string[]]$Skip = @()) {
+    if ($SkipMenuWalk) { return }
     $script:currentArea = "menus ($state)"
     Log "walking every menu item: $state"
     foreach ($m in @(Menu-Model $script:menu)) {
@@ -884,10 +916,19 @@ function Find-Dialog-Any {
     return $h
 }
 
+function Select-Row([int]$i) {
+    [W]::ListEnsureVisible($script:list, $i)
+    $r = [W]::ListItemRect($script:list, $i); $c = [W]::ClientScreenRect($script:list)
+    [W]::Front($script:main)
+    [W]::Click($c.Left + 40, $c.Top + [int](($r.Top + $r.Bottom) / 2), $false); Start-Sleep -Milliseconds 500
+}
+
 # Undo what a menu command may have changed, so the next one starts from the same place.
 $script:baselineTarget = 'Application'
 function Restore-Baseline($state) {
     foreach ($h in Popups) { Close-Window $h }
+    # Refresh and the like drop the selection; the commands for one event need it.
+    if ([W]::ListCount($script:list) -gt 0 -and [W]::ListSelected($script:list) -lt 0) { Select-Row 0 }
     $s = Main-State
     if ($s.cols -ne $script:defaultCols) { Set-Columns-Default }
     if ($script:baselineChecks -ne $null -and $s.checks -ne $script:baselineChecks) {
@@ -929,23 +970,41 @@ function Select-Tree($path) {
     return $true
 }
 
+$script:lastTreeClick = [datetime]::MinValue; $script:lastTreeX = $script:lastTreeY = -1000
 function Click-TreeItem($h) {
     [W]::TreeEnsureVisible($script:tree, $h); Start-Sleep -Milliseconds 80
     $r = [W]::TreeItemRect($script:tree, $h)
     $p = New-Object W+POINT; $p.X = [int](($r.Left + $r.Right) / 2); $p.Y = [int](($r.Top + $r.Bottom) / 2)
     $tr = [W]::ClientScreenRect($script:tree)
     [W]::Front($script:main)
-    [W]::Click($tr.Left + $p.X, $tr.Top + $p.Y, $false)
+    $x = $tr.Left + $p.X; $y = $tr.Top + $p.Y
+    # Two quick clicks on one spot (rows scroll under the mouse) are a double-click to Windows, which selects nothing.
+    if ([math]::Abs($x - $script:lastTreeX) -le 8 -and [math]::Abs($y - $script:lastTreeY) -le 8) {
+        $left = [W]::GetDoubleClickTime() + 60 - ((Get-Date) - $script:lastTreeClick).TotalMilliseconds
+        if ($left -gt 0) { Start-Sleep -Milliseconds ([int]$left) }
+    }
+    [W]::Click($x, $y, $false)
+    $script:lastTreeClick = Get-Date; $script:lastTreeX = $x; $script:lastTreeY = $y
 }
 
 # ---------------------------------------------------------------------------------------------------------------
 # File dialogs
 
+$script:fileDialogSaid = @()   # message boxes that followed the last file dialog
 function Fill-FileDialog($dlg, $path, [string]$type = $null) {
+    $script:fileDialogSaid = @()
     [W]::Front($dlg); Start-Sleep -Milliseconds 300
     if ($type) {
-        $combo = [W]::Children($dlg) | Where-Object { [W]::ClassName($_) -eq 'ComboBox' -and [W]::IsWindowVisible($_) } | Where-Object {
-            $c = $_; (0..([W]::ComboCount($c) - 1)) | Where-Object { [W]::ComboItem($c, $_) -like "$type*" } } | Select-Object -First 1
+        # The dialog fills this list a moment after it appears.
+        $script:typeCombo = $null
+        Wait-Until {
+            foreach ($c in [W]::Children($dlg)) {
+                if ([W]::ClassName($c) -ne 'ComboBox' -or -not [W]::IsWindowVisible($c)) { continue }
+                for ($i = 0; $i -lt [W]::ComboCount($c); $i++) { if ([W]::ComboItem($c, $i) -like "$type*") { $script:typeCombo = $c; return $true } }
+            }
+            return $false
+        } 5 | Out-Null
+        $combo = $script:typeCombo
         if ($combo) {
             $n = [W]::ComboCount($combo)
             $index = (0..($n - 1)) | Where-Object { [W]::ComboItem($combo, $_) -like "$type*" } | Select-Object -First 1
@@ -953,6 +1012,7 @@ function Fill-FileDialog($dlg, $path, [string]$type = $null) {
             [W]::Key(0x24, $false, $false, $false)
             for ($i = 0; $i -lt $index; $i++) { [W]::Key(0x28, $false, $false, $false) }
             [W]::Key(0x0D, $false, $false, $false); Start-Sleep -Milliseconds 300
+            if ([W]::GetText($combo) -notlike "$type*") { Finding fail "Could not pick file type '$type' in the file dialog (it shows '$([W]::GetText($combo))')" }
         } else { Finding fail "The file dialog has no file type '$type'" }
     }
     $edit = [W]::Children($dlg) | Where-Object { [W]::ClassName($_) -eq 'Edit' -and [W]::IsWindowVisible($_) -and [W]::ClassName([W]::GetParent($_)) -eq 'ComboBox' } | Select-Object -First 1
@@ -963,7 +1023,11 @@ function Fill-FileDialog($dlg, $path, [string]$type = $null) {
     [W]::Key(0x0D, $false, $false, $false)
     Start-Sleep -Milliseconds 800
     # "Replace it?" and similar follow-up boxes.
-    foreach ($h in Popups) { if ([W]::IsWindow($h) -and $h -ne $dlg -and (Kind $h) -eq 'message') { Answer $h @(6, 1) } }
+    foreach ($h in Popups) {
+        if (-not [W]::IsWindow($h) -or $h -eq $dlg) { continue }
+        if ((Kind $h) -eq 'confirm') { Answer-Confirm $h 6 }
+        elseif ((Kind $h) -eq 'message') { $script:fileDialogSaid += "message '$([W]::GetText($h))': $(MessageText $h)"; Answer $h @(6, 1) }
+    }
     return (Wait-Until { -not [W]::IsWindow($dlg) } 5)
 }
 
@@ -995,10 +1059,16 @@ Start-App
 Check ([W]::ListCount($script:list) -gt 0) 'Application opens with rows' "status: $(Status)"
 Shot 'opened' | Out-Null
 $script:defaultCols = [W]::HeaderCount($script:header)
+$lc = [W]::ClientScreenRect($script:list)
+$script:baselineChecks = (Main-State).checks
+$skip = @('Exit', 'Restart as administrator')
+if ($Safe) { $skip += 'Clear Log...' }
+$allPath = Join-Path $files 'all.evtx'
 
 # --- Main window: inventory and layout --------------------------------------------------------------------------
 $script:currentArea = 'main window'
 try {
+Enter-Section
 $all = [W]::Children($script:main)
 foreach ($k in $all) {
     if (-not [W]::IsWindowVisible($k) -and [W]::GetParent($k) -eq $script:main) { Finding polish "Main window has a hidden control: $(Describe $k) (hidden or unused element)" }
@@ -1031,17 +1101,15 @@ $r0 = [W]::ListItemRect($script:list, 0); $lc = [W]::ClientScreenRect($script:li
 Check ([W]::ListSelected($script:list) -eq 0) 'Clicking the first row selects it'
 Wait-Until { [W]::GetText($script:detail).Length -gt 0 } 10 | Out-Null
 Check ([W]::GetText($script:detail).Length -gt 0) 'The detail pane shows the selected event'
-$script:baselineChecks = (Main-State).checks
 
 # --- Every menu item, log open and a row selected ---------------------------------------------------------------
-$skip = @('Exit', 'Restart as administrator')
-if ($Safe) { $skip += 'Clear Log...' }
 Walk-Menus 'log open, row selected' $skip
 
 # --- Keyboard shortcuts ------------------------------------------------------------------------------------------
 } catch { Section-Failed $_ }
 $script:currentArea = 'shortcuts'
 try {
+Enter-Section
 Select-Tree 'Windows Logs/Application' | Out-Null; Wait-Rows | Out-Null
 Click-Window $script:list; Start-Sleep -Milliseconds 300
 $r0 = [W]::ListItemRect($script:list, 0); [W]::Click($lc.Left + 40, $lc.Top + [int](($r0.Top + $r0.Bottom) / 2), $false); Start-Sleep -Milliseconds 400
@@ -1066,7 +1134,7 @@ foreach ($k in $shortcuts) {
             $ok = if ($k['shift']) { $clip -match '<Event ' } else { $clip -match 'Log Name:' }
             Check $ok "$($k.name) copies the selected event" ($clip.Substring(0, [math]::Min(60, $clip.Length)) -replace "`r?`n", ' / ')
         }
-        'any' { Check ($r.effect.Count -gt 0 -or $true) "$($k.name) runs" ($r.effect -join ' | ') }
+        'any' { Check ($r.effect.Count -gt 0) "$($k.name) runs" ($r.effect -join ' | ') }
         'none' { Check (-not $r.popped.Count) "$($k.name) does nothing unexpected" }
         default { Check (@($r.popped | Where-Object { $_ -like "*$($k.expect)*" }).Count -gt 0) "$($k.name) opens $($k.expect)" ($r.popped -join ' | ') }
     }
@@ -1076,6 +1144,7 @@ foreach ($k in $shortcuts) {
 } catch { Section-Failed $_ }
 $script:currentArea = 'list'
 try {
+Enter-Section
 $r0 = [W]::ListItemRect($script:list, 1)
 $y = $lc.Top + [int](($r0.Top + $r0.Bottom) / 2)
 $r = Try-Command 'double-click a row' { [W]::Click($lc.Left + 60, $y, $false); Start-Sleep -Milliseconds 40; [W]::Click($lc.Left + 60, $y, $false) }
@@ -1126,6 +1195,7 @@ Shot 'list-keys' | Out-Null
 } catch { Section-Failed $_ }
 $script:currentArea = 'column headers'
 try {
+Enter-Section
 $n = [W]::HeaderCount($script:header)
 for ($i = 0; $i -lt $n; $i++) {
     $t = [W]::HeaderText($script:header, $i)
@@ -1164,10 +1234,10 @@ for ($k = 0; $k -lt 2 -and ([W]::HeaderFormat($script:header, 1) -band 0x200) -e
 $h0 = [W]::HeaderText($script:header, 0)
 $r0 = [W]::HeaderItemRect($script:header, 0); $r2 = [W]::HeaderItemRect($script:header, 2)
 $sx = $hw.Left + [int](($r0.Left + $r0.Right) / 2); $sy = $hw.Top + [int](($r0.Top + $r0.Bottom) / 2)
-[W]::SetCursorPos($sx, $sy); Start-Sleep -Milliseconds 100
+[W]::SetCursorPos($sx, $sy) | Out-Null; Start-Sleep -Milliseconds 100
 [W]::mouse_event([W]::LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
 $tx = $hw.Left + $r2.Right - 10
-for ($i = 1; $i -le 15; $i++) { [W]::SetCursorPos($sx + [int](($tx - $sx) * $i / 15), $sy); Start-Sleep -Milliseconds 30 }
+for ($i = 1; $i -le 15; $i++) { [W]::SetCursorPos($sx + [int](($tx - $sx) * $i / 15), $sy) | Out-Null; Start-Sleep -Milliseconds 30 }
 [W]::mouse_event([W]::LEFTUP, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 600
 Watch 'dragging a column header'
 $order = [W]::Remote($script:header, 0x1211, [IntPtr]$n, (New-Object byte[] (4 * $n)), 4 * $n)   # HDM_GETORDERARRAY
@@ -1180,10 +1250,11 @@ Restore-Baseline 'columns'
 } catch { Section-Failed $_ }
 $script:currentArea = 'layout'
 try {
+Enter-Section
 function Drag([double]$x, [double]$y, [double]$dx, [double]$dy) {
-    [W]::SetCursorPos([int]$x, [int]$y); Start-Sleep -Milliseconds 150
+    [W]::SetCursorPos([int]$x, [int]$y) | Out-Null; Start-Sleep -Milliseconds 150
     [W]::mouse_event([W]::LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 120
-    for ($i = 1; $i -le 10; $i++) { [W]::SetCursorPos([int]($x + $dx * $i / 10), [int]($y + $dy * $i / 10)); Start-Sleep -Milliseconds 30 }
+    for ($i = 1; $i -le 10; $i++) { [W]::SetCursorPos([int]($x + $dx * $i / 10), [int]($y + $dy * $i / 10)) | Out-Null; Start-Sleep -Milliseconds 30 }
     [W]::mouse_event([W]::LEFTUP, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 300
 }
 [W]::Front($script:main)
@@ -1195,29 +1266,33 @@ $dr = [W]::Rect($script:detail)
 Drag ($lr2.Left + 200) (($lr2.Bottom + $dr.Top) / 2) 0 (-120)
 $dr2 = [W]::Rect($script:detail)
 Check ([math]::Abs($dr2.Top - $dr.Top) -gt 60) 'Dragging the list/detail gap resizes the panes' "detail top $($dr.Top) -> $($dr2.Top)"
-# Dragging a splitter all the way must not make a pane vanish or go negative.
-Drag (($tr.Right + $lr2.Left) / 2) ($lr2.Top + 100) -2000 0
-$t3 = [W]::Rect($script:tree)
-Check ($t3.Right - $t3.Left -gt 20) 'The tree keeps a minimum width when its gap is dragged far left' "tree width $($t3.Right - $t3.Left)"
-$lr3 = [W]::Rect($script:list)
-Drag (($t3.Right + $lr3.Left) / 2) ($lr3.Top + 100) 4000 0
-$lr4 = [W]::Rect($script:list)
-Check ($lr4.Right - $lr4.Left -gt 20) 'The list keeps a minimum width when the gap is dragged far right' "list width $($lr4.Right - $lr4.Left)"
-Shot 'splitter-extremes' | Out-Null
-$dr3 = [W]::Rect($script:detail); $lr4 = [W]::Rect($script:list)
-Drag ($lr4.Left + 100) (($lr4.Bottom + $dr3.Top) / 2) 0 4000
-$dr4 = [W]::Rect($script:detail)
-Check ($dr4.Bottom - $dr4.Top -gt 10) 'The detail pane keeps a minimum height when its gap is dragged far down' "detail height $($dr4.Bottom - $dr4.Top)"
-Drag ($lr4.Left + 100) (([W]::Rect($script:list).Bottom + $dr4.Top) / 2) 0 -4000
-$lr5 = [W]::Rect($script:list)
-Check ($lr5.Bottom - $lr5.Top -gt 10) 'The list keeps a minimum height when the gap is dragged far up' "list height $($lr5.Bottom - $lr5.Top)"
+# Dragging a splitter all the way must not make a pane vanish. Positions are read afresh before every drag, and
+# each drag must really move something, so a missed splitter cannot pass.
+function Drag-TreeGap([double]$dx) { $t = [W]::Rect($script:tree); $l = [W]::Rect($script:list); Drag (($t.Right + $l.Left) / 2) ($l.Top + 100) $dx 0 }
+function Drag-DetailGap([double]$dy) { $l = [W]::Rect($script:list); $d = [W]::Rect($script:detail); Drag (($d.Left + $d.Right) / 2) (($l.Bottom + $d.Top) / 2) 0 $dy }
+$treeHome = [W]::Rect($script:tree).Right
+$x0 = [W]::Rect($script:list).Left; Drag-TreeGap -2000
+$t = [W]::Rect($script:tree); $x1 = [W]::Rect($script:list).Left
+Check ($x1 -lt $x0 -and $t.Right - $t.Left -gt 20) 'The tree keeps a minimum width when its gap is dragged far left' "tree width $($t.Right - $t.Left), list left $x0 -> $x1"
+Shot 'splitter-far-left' | Out-Null
+Drag-TreeGap 4000
+$l = [W]::Rect($script:list)
+Check ($l.Left -gt $x1 -and $l.Right - $l.Left -gt 20) 'The list keeps a minimum width when the gap is dragged far right' "list width $($l.Right - $l.Left), list left $x1 -> $($l.Left)"
+Shot 'splitter-far-right' | Out-Null
+Drag-TreeGap ($treeHome - [W]::Rect($script:tree).Right)
+$y0 = [W]::Rect($script:detail).Top; Drag-DetailGap 4000
+$d = [W]::Rect($script:detail)
+Check ($d.Top -gt $y0 -and $d.Bottom - $d.Top -gt 10) 'The detail pane keeps a minimum height when its gap is dragged far down' "detail height $($d.Bottom - $d.Top), top $y0 -> $($d.Top)"
+Shot 'splitter-far-down' | Out-Null
+$y1 = $d.Top; Drag-DetailGap -4000
+$l = [W]::Rect($script:list); $d = [W]::Rect($script:detail)
+Check ($d.Top -lt $y1 -and $l.Bottom - $l.Top -gt 10) 'The list keeps a minimum height when the gap is dragged far up' "list height $($l.Bottom - $l.Top), detail top $y1 -> $($d.Top)"
 Shot 'splitter-vertical-extremes' | Out-Null
 Watch 'dragging the splitters'
 # Put the splitters back near the default.
 $wr = [W]::Rect($script:main)
-Drag (([W]::Rect($script:tree).Right + [W]::Rect($script:list).Left) / 2) ($wr.Top + 200) ($wr.Left + 250 - [W]::Rect($script:tree).Right) 0
-Drag ([W]::Rect($script:list).Left + 100) (([W]::Rect($script:list).Bottom + [W]::Rect($script:detail).Top) / 2) 0 ($wr.Top + [int](($wr.Bottom - $wr.Top) * 0.55) - [W]::Rect($script:list).Bottom)
-
+Drag-TreeGap ($wr.Left + 280 - [W]::Rect($script:tree).Right)
+Drag-DetailGap ($wr.Top + [int](($wr.Bottom - $wr.Top) * 0.6) - [W]::Rect($script:list).Bottom)
 foreach ($size in @(@(400, 300, 'small'), @(1600, 1000, 'large'), @(640, 480, 'VGA'))) {
     [W]::ShowWindow($script:main, 9) | Out-Null
     [W]::MoveWindow($script:main, 20, 20, [int]($size[0] * (Scale $script:main)), [int]($size[1] * (Scale $script:main)), $true) | Out-Null
@@ -1242,6 +1317,7 @@ Start-Sleep -Milliseconds 500
 } catch { Section-Failed $_ }
 $script:currentArea = 'scenarios'
 try {
+Enter-Section
 Select-Tree 'Windows Logs/Application' | Out-Null; Wait-Rows | Out-Null; Wait-Quiet | Out-Null
 
 # Filter by our test event ID.
@@ -1293,8 +1369,9 @@ foreach ($fmt in @(@('Event Files', 'filtered.evtx'), @('XML', 'filtered.xml'), 
     $saved[$fmt[1]] = $path
 }
 if ($saved['filtered.csv'] -and (Test-Path $saved['filtered.csv'])) {
-    $csv = Get-Content $saved['filtered.csv']
-    Check ($csv.Count -ge 2 -and ($csv[1..($csv.Count - 1)] | Where-Object { $_ -notmatch 'Error' }).Count -eq 0) 'The saved CSV has only the filtered (Error) rows' "$($csv.Count) lines"
+    $csv = @(Import-Csv $saved['filtered.csv'])
+    $csvLevels = @($csv | ForEach-Object { $_.Level } | Sort-Object -Unique)
+    Check ($csv.Count -eq [W]::ListCount($script:list) -and ($csvLevels -join ',') -eq 'Error') 'The saved CSV has exactly the filtered (Error) rows' "$($csv.Count) rows, levels $($csvLevels -join ',')"
 }
 if ($saved['filtered.xml'] -and (Test-Path $saved['filtered.xml'])) {
     try { [xml](Get-Content $saved['filtered.xml'] -Raw) | Out-Null; Pass 'The saved XML parses' } catch { Finding fail "The saved XML does not parse: $($_.Exception.Message)" }
@@ -1435,6 +1512,7 @@ if ($d) {
 } catch { Section-Failed $_ }
 $script:currentArea = 'custom views'
 try {
+Enter-Section
 Invoke-Menu 'Create Custom View...'
 $d = Find-Dialog 'Custom View'
 if ($d) {
@@ -1461,8 +1539,12 @@ Invoke-Menu 'Edit Custom View...'
 $d = Find-Dialog 'Custom View'
 if ($d) {
     Check ([W]::GetText([W]::GetDlgItem($d, 150)) -eq 'UI Walk View') 'Edit Custom View shows the saved name'
-    Check ([W]::GetText([W]::GetDlgItem($d, 121)) -eq '101-104') 'Edit Custom View shows the saved event IDs' ([W]::GetText([W]::GetDlgItem($d, 121)))
-    [W]::SetText([W]::GetDlgItem($d, 121), '103')
+    # A saved view opens as XML, with the ordinary fields empty and disabled.
+    $xml = [W]::GetText([W]::GetDlgItem($d, 131))
+    Check ($xml -match '101' -and $xml -match '104') 'Edit Custom View shows the saved query' $xml.Substring(0, [math]::Min(120, $xml.Length))
+    if (-not [W]::IsWindowEnabled([W]::GetDlgItem($d, 121))) { Finding polish 'Edit Custom View shows a view made with the fields only as XML; its fields come back empty and greyed' (Shot 'edit-view' $d) }
+    $new = $xml -replace '\*\[System\[.*?\]\]', '*[System[(EventID=103)]]'
+    [W]::SetText([W]::GetDlgItem($d, 131), $new)
     Press-Button $d 1 | Out-Null
     Wait-Quiet | Out-Null; Start-Sleep -Seconds 1
     $ids = @((0..([math]::Min([W]::ListCount($script:list), 20) - 1)) | ForEach-Object { [W]::ItemText($script:list, $_, 3) } | Sort-Object -Unique)
@@ -1487,19 +1569,27 @@ if (Test-Path $viewXml) {
     Wait-Until { @(Tree-Items | Where-Object { $_.text -eq 'UI Walk View' }).Count -gt 0 } 10 | Out-Null
     Handle-Popups 'import custom view' @(1) | Out-Null
     Check (@(Tree-Items | Where-Object { $_.text -eq 'UI Walk View' }).Count) 'Import Custom View brings it back'
+    # Leave nothing behind, so the walk can run again on the same machine.
+    Select-Tree 'Custom Views/UI Walk View' | Out-Null; Wait-Quiet | Out-Null
+    Invoke-Menu 'Delete Custom View'; Start-Sleep -Milliseconds 500
+    $box = Popups | Where-Object { (Kind $_) -eq 'message' } | Select-Object -First 1
+    if ($box) { Answer $box @(6) }
+    Check (Wait-Until { -not @(Tree-Items | Where-Object { $_.text -eq 'UI Walk View' }).Count } 10) 'The imported view can be deleted too'
 }
 $bad = Join-Path $files 'not-a-view.xml'; Set-Content $bad '<nope/>'
 Invoke-Menu 'Import Custom View...'
 $fd = Find-FileDialog
 if ($fd) { Fill-FileDialog $fd $bad | Out-Null }
 Start-Sleep -Milliseconds 600
-$popped = Handle-Popups 'import a file that is not a view' @(1)
+$popped = @($script:fileDialogSaid) + @(Handle-Popups 'import a file that is not a view' @(1))
 Check (@($popped | Where-Object { $_ -match 'message' }).Count) 'Importing a file that is not a view says so' ($popped -join ' | ')
 
 # Saved log.
 } catch { Section-Failed $_ }
 $script:currentArea = 'saved log'
 try {
+Enter-Section
+if (-not (Test-Path $allPath)) { & wevtutil.exe epl Application $allPath }   # when the scenarios section did not save it
 if (Test-Path $allPath) {
     Invoke-Menu 'Open Saved Log...'
     $fd = Find-FileDialog
@@ -1516,6 +1606,7 @@ if (Test-Path $allPath) {
 } catch { Section-Failed $_ }
 $script:currentArea = 'log properties'
 try {
+Enter-Section
 Select-Tree 'Windows Logs/Application' | Out-Null; Wait-Rows | Out-Null
 Invoke-Menu 'Log Properties'
 $d = Find-Dialog 'Log Properties' 15
@@ -1527,11 +1618,11 @@ if ($d) {
     $popped = Handle-Popups 'log size abc' @(1) $null 0 $d
     Check (@($popped | Where-Object { $_ -match 'message' }).Count -and [W]::IsWindow($d)) 'Log Properties refuses a size that is not a number' ($popped -join ' | ')
     if ($Safe) { Close-Window $d } else {
-        [W]::SetText($max, '20480'); Press-Button $d 1 | Out-Null
+        $popped = @(); [W]::SetText($max, '30720'); Press-Button $d 1 | Out-Null
         Wait-Quiet | Out-Null; Start-Sleep -Milliseconds 800
-        Handle-Popups 'saving log properties' @(1) | Out-Null
+        $popped = @(Handle-Popups 'saving log properties' @(1))
         $maxKb = (Get-WinEvent -ListLog Application).MaximumSizeInBytes / 1KB
-        Check ($maxKb -eq 20480) 'Log Properties OK saves the maximum size' "$maxKb KB; status: $(Status)"
+        Check ($maxKb -eq 30720 -and -not $popped.Count) 'Log Properties OK saves a new maximum size' "$maxKb KB (wanted 30720); $($popped -join ' | ')"
     }
 }
 $backup = Join-Path $files 'before-clear.evtx'
@@ -1547,9 +1638,9 @@ if (-not $Safe) {
         $fd = Find-FileDialog
         if ($fd) { Fill-FileDialog $fd $backup | Out-Null }
     }
-    Wait-Until { (Status) -match 'Cleared' } 30 | Out-Null
-    Handle-Popups 'clear log' @(1) | Out-Null
-    Check ((Status) -match 'Cleared') 'Clear Log clears the log' (Status)
+    Wait-Until { (Status) -match '^0 events' } 15 | Out-Null
+    $popped = @(Handle-Popups 'clear log' @(1))
+    Check ((Status) -match '^0 events' -and -not $popped.Count) 'Clear Log clears the log without an error' "$(Status) $($popped -join ' | ')"
     Check ((Test-Path $backup) -and (Get-Item $backup).Length -gt 0) 'Clear Log saved the backup first'
     Wait-Until { [W]::ListCount($script:list) -le 1 } 10 | Out-Null
     Check ([W]::ListCount($script:list) -le 1) 'The list empties after Clear Log' "$([W]::ListCount($script:list)) rows"
@@ -1561,6 +1652,7 @@ if (-not $Safe) {
 } catch { Section-Failed $_ }
 $script:currentArea = 'new events'
 try {
+Enter-Section
 Select-Tree 'Windows Logs/Application' | Out-Null; Wait-Quiet | Out-Null
 $before = [W]::ListCount($script:list)
 & eventcreate.exe /l Application /t information /so EvUiWalk /id 105 /d 'ui-walk new event' 2>&1 | Out-Null
@@ -1576,7 +1668,10 @@ $empty = Tree-Items | Where-Object { $_.path -match 'Windows Logs/Setup$' } | Se
 } catch { Section-Failed $_ }
 $script:currentArea = 'tree'
 try {
+Enter-Section
+Wait-Until { @(Tree-Items).Count -gt 100 } 20 | Out-Null   # the list of logs loads in the background
 $items = @(Tree-Items)
+Check ($items.Count -gt 100) 'The tree lists the logs of this computer' "$($items.Count) nodes"
 Log "clicking $([math]::Min($items.Count, $MaxTreeItems)) of $($items.Count) tree nodes"
 $slow = @()
 $i = 0
@@ -1595,7 +1690,7 @@ foreach ($it in $items) {
     if ($s -match 'error|failed|denied' -and $s -notmatch '\b0 error') { Finding info "Tree node '$($it.path)': status bar says '$s'" }
     if ([W]::TreeNext($script:tree, [IntPtr]::Zero, 9) -ne $it.h) {
         $sel = [W]::TreeNext($script:tree, [IntPtr]::Zero, 9)
-        if ($sel -ne [IntPtr]::Zero -and [W]::TreeText($script:tree, $sel) -ne $it.text) { Finding glitch "Clicking tree node '$($it.path)' selected '$([W]::TreeText($script:tree, $sel))' instead" }
+        if ($sel -ne [IntPtr]::Zero) { Finding glitch "Clicking tree node '$($it.path)' selected '$([W]::TreeText($script:tree, $sel))' instead" }
     }
 }
 if ($slow.Count) { Finding polish "These logs took over 9 s to settle: $($slow[0..([math]::Min(9, $slow.Count - 1))] -join ', ')" }
@@ -1610,6 +1705,7 @@ Watch 'tree keys'
 } catch { Section-Failed $_ }
 $script:currentArea = 'view toggles'
 try {
+Enter-Section
 $n0 = (Main-State).treeCount
 Invoke-Menu 'Show Analytic and Debug Logs'; Start-Sleep -Seconds 2; Wait-Quiet 30 | Out-Null
 $n1 = (Main-State).treeCount
@@ -1636,11 +1732,11 @@ Invoke-Menu 'Use the classic reader for classic logs'; Wait-Rows | Out-Null
 } catch { Section-Failed $_ }
 $script:currentArea = 'exit'
 try {
+Enter-Section
 if (-not $Safe) {
     $old = $script:proc
     Invoke-Menu 'Restart as administrator'
     $ok = Wait-Until { $old.HasExited } 15
-    Handle-Popups 'restart as administrator' | Out-Null
     if ($ok) {
         $new = Get-Process event-viewer-rs -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $old.Id } | Select-Object -First 1
         Check ([bool]$new) 'Restart as administrator starts a new instance' "old exit code $($old.ExitCode)"
@@ -1673,6 +1769,7 @@ if ($script:proc.HasExited) { Check ($script:proc.ExitCode -eq 0) 'The app exits
 
 $script:currentArea = 'menus (all states)'
 foreach ($rec in $script:menuSeen.Values) {
+    if ($Only) { break }   # a partial run does not visit every state
     if ($rec.name -match 'Exit|Restart as administrator|Delete Custom View|Clear Log') { continue }
     if ($rec.effects -eq 0 -and $rec.name -match 'Refresh|Stop Search') { Finding info "Menu item '$($rec.name)' showed no visible change (expected when nothing is running or new)"; continue }
     if ($rec.enabled -eq 0) { Finding polish "Menu item '$($rec.name)' was greyed in every state tried (unused?)" }
@@ -1681,7 +1778,7 @@ foreach ($rec in $script:menuSeen.Values) {
 $errs = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1002; StartTime = $startTime } -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'event-viewer-rs' })
 foreach ($e in $errs) { Finding fail "Application Error event $($e.Id): $(($e.Message -split "`n")[0])" }
 if (Test-Path $crashLog) { Finding fail "Crash log written: $((Get-Content $crashLog -TotalCount 2) -join ' ')" }
-for ($i = 0; $i -lt 3; $i++) { if (-not $script:statusUsed.ContainsKey($i)) { Finding polish "Status bar part $i stayed empty in every state (unused element)" } }
+for ($i = 0; $i -lt 3 -and -not $Only; $i++) { if (-not $script:statusUsed.ContainsKey($i)) { Finding polish "Status bar part $i stayed empty in every state (unused element)" } }
 Log "slowest UI response seen: $script:maxLatency ms"
 if ($script:maxLatency -gt 500) { Finding polish "The UI thread once took $script:maxLatency ms to answer (non-blocking goal)" }
 

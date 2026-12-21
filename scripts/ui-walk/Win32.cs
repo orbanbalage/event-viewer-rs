@@ -42,6 +42,7 @@ public static class W {
     [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hgt, bool repaint);
+    [DllImport("user32.dll")] public static extern uint GetDoubleClickTime();
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
@@ -336,7 +337,8 @@ public static class W {
     public static int ComboSel(IntPtr c) { return (int)SendMessage(c, 0x0147, IntPtr.Zero, IntPtr.Zero); }
     public static int ComboDroppedWidth(IntPtr c) { return (int)SendMessage(c, 0x015F, IntPtr.Zero, IntPtr.Zero); }
     public static string ComboItem(IntPtr c, int i) {
-        return Utf16(Remote(c, 0x0148, (IntPtr)i, new byte[2048], 2048), 0);
+        // Windows marshals CB_* text itself, so this takes a buffer of ours, not one in the app.
+        var b = new StringBuilder(1024); GetTextMsg(c, 0x0148, (IntPtr)i, b); return b.ToString();
     }
 
     // Buttons ---------------------------------------------------------------------------------------------------
