@@ -1634,7 +1634,11 @@ fn create_or_edit_view(a: &App, edit: Option<usize>) {
             .map(|v| (v.path.clone(), v.view.clone()))
     });
     let (filter, manual) = match (&existing, a.spec.borrow().filter.clone()) {
-        (Some((_, v)), _) => (evcore::Filter::default(), Some(v.query.clone())),
+        // Back in the boxes if they can show the whole query, otherwise as XML.
+        (Some((_, v)), _) => match evcore::Filter::from_query_list(&v.query, &v.paths()) {
+            Some(f) => (f, None),
+            None => (evcore::Filter::default(), Some(v.query.clone())),
+        },
         (None, ViewFilter::Fields(f)) => (f, None),
         (None, ViewFilter::Query(q)) => (evcore::Filter::default(), Some(q)),
         (None, ViewFilter::None) => (evcore::Filter::default(), None),

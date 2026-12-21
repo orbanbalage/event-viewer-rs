@@ -1539,16 +1539,28 @@ Invoke-Menu 'Edit Custom View...'
 $d = Find-Dialog 'Custom View'
 if ($d) {
     Check ([W]::GetText([W]::GetDlgItem($d, 150)) -eq 'UI Walk View') 'Edit Custom View shows the saved name'
-    # A saved view opens as XML, with the ordinary fields empty and disabled.
+    # A view made with the fields comes back in the fields.
+    $idBox = [W]::GetDlgItem($d, 121)
+    $shown = "logs '$([W]::GetText([W]::GetDlgItem($d, 152)))', IDs '$([W]::GetText($idBox))'"
+    Shot 'edit-view' $d | Out-Null
+    Check ([W]::IsWindowEnabled($idBox) -and $shown -eq "logs 'Application', IDs '101-104'") 'Edit Custom View shows the fields the view was made with' $shown
+    [W]::SetText($idBox, '102'); Press-Button $d 1 | Out-Null
+    Wait-Quiet | Out-Null; Start-Sleep -Seconds 1
+    $ids = @((0..([math]::Min([W]::ListCount($script:list), 20) - 1)) | ForEach-Object { [W]::ItemText($script:list, $_, 3) } | Sort-Object -Unique)
+    Check (($ids -join ',') -eq '102') 'Editing the custom view in the fields applies the new filter' "ids: $($ids -join ',')"
+}
+Invoke-Menu 'Edit Custom View...'
+$d = Find-Dialog 'Custom View'
+if ($d) {
+    Press-Button $d 130 | Out-Null; Start-Sleep -Milliseconds 300   # Edit query manually
     $xml = [W]::GetText([W]::GetDlgItem($d, 131))
-    Check ($xml -match '101' -and $xml -match '104') 'Edit Custom View shows the saved query' $xml.Substring(0, [math]::Min(120, $xml.Length))
-    if (-not [W]::IsWindowEnabled([W]::GetDlgItem($d, 121))) { Finding polish 'Edit Custom View shows a view made with the fields only as XML; its fields come back empty and greyed' (Shot 'edit-view' $d) }
+    Check ($xml -match 'EventID=102') 'Edit Custom View shows the saved query as XML when asked' $xml.Substring(0, [math]::Min(120, $xml.Length))
     $new = $xml -replace '\*\[System\[.*?\]\]', '*[System[(EventID=103)]]'
     [W]::SetText([W]::GetDlgItem($d, 131), $new)
     Press-Button $d 1 | Out-Null
     Wait-Quiet | Out-Null; Start-Sleep -Seconds 1
     $ids = @((0..([math]::Min([W]::ListCount($script:list), 20) - 1)) | ForEach-Object { [W]::ItemText($script:list, $_, 3) } | Sort-Object -Unique)
-    Check (($ids -join ',') -eq '103') 'Editing the custom view applies the new filter' "ids: $($ids -join ',')"
+    Check (($ids -join ',') -eq '103') 'Editing the custom view as XML applies the new filter' "ids: $($ids -join ',')"
 }
 $viewXml = Join-Path $files 'ui-walk-view.xml'
 Invoke-Menu 'Export Custom View...'

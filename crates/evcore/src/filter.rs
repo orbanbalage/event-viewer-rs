@@ -380,6 +380,160 @@ impl Filter {
     }
 }
 
+/// Splits at `sep` outside brackets, parentheses and quotes.
+fn split_top<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
+    let (mut out, mut start, mut depth, mut quoted) = (Vec::new(), 0, 0i32, false);
+    for (i, c) in s.char_indices() {
+        match c {
+            '\'' => quoted = !quoted,
+            '[' | '(' if !quoted => depth += 1,
+            ']' | ')' if !quoted => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && !quoted && i >= start && s[i..].starts_with(sep) {
+            out.push(s[start..i].trim());
+            start = i + sep.len();
+        }
+    }
+    out.push(s[start..].trim());
+    out
+}
+
+/// Query XML with the whitespace that means nothing taken out, for comparing.
+fn squeeze(xml: &str) -> String {
+    let words: Vec<&str> = xml.split_whitespace().collect();
+    words.join(" ").replace("> <", "><")
+}
+
+/// The quoted value in `name='value'`. `None` if the filter boxes, which are comma separated, can't hold it.
+fn quoted(term: &str, name: &str) -> Option<String> {
+    let v = term
+        .strip_prefix(name)?
+        .strip_prefix("='")?
+        .strip_suffix('\'')?;
+    (!v.contains([',', ';', '\''])).then(|| v.to_string())
+}
+
+/// `EventID=7` or `(EventID >= 5 and EventID <= 9)` as typed in the Event IDs box.
+fn id_text(term: &str) -> Option<String> {
+    if let Some(n) = term.strip_prefix("EventID=") {
+        return n.parse::<u32>().ok().map(|n| n.to_string());
+    }
+    let (a, b) = term
+        .strip_prefix("(EventID >= ")?
+        .strip_suffix(')')?
+        .split_once(" and EventID <= ")?;
+    Some(format!(
+        "{}-{}",
+        a.parse::<u32>().ok()?,
+        b.parse::<u32>().ok()?
+    ))
+}
+
+fn system_terms(xpath: &str) -> Option<&str> {
+    xpath.strip_prefix("*[System[")?.strip_suffix("]]")
+}
+
+/// The FILETIME `iso_time` wrote.
+fn parse_iso(s: &str) -> Option<u64> {
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<u32>().ok();
+    let t = utc_to_filetime(
+        n(0..4)? as i64,
+        n(5..7)?,
+        n(8..10)?,
+        n(11..13)?,
+        n(14..16)?,
+        n(17..19)?,
+    );
+    let ms = s.get(20..).and_then(|f| f.strip_suffix('Z')).unwrap_or("0");
+    Some(t + ms.get(..3).unwrap_or("0").parse::<u64>().ok()? * 10_000)
+}
+
+impl Filter {
+    /// The filter whose `query_list` is `xml`, so a saved view opens in the same boxes it was made with.
+    /// `None` for a query the boxes can't show in full; that one has to be edited as XML.
+    pub fn from_query_list(xml: &str, paths: &[String]) -> Option<Filter> {
+        let root = crate::eventxml::parse(xml)?;
+        let query = root.child("Query")?;
+        let text = |name: &str| query.child(name).map(|n| n.text.trim().to_string());
+        let mut f = Filter::default();
+        let mut ids: Vec<String> = Vec::new();
+        let select = text("Select")?;
+        if select != "*" {
+            for part in split_top(system_terms(&select)?, " and ") {
+                f.read_term(part, &mut ids)?;
+            }
+        }
+        if let Some(s) = text("Suppress") {
+            let terms = system_terms(&s)?.strip_prefix('(')?.strip_suffix(')')?;
+            for t in split_top(terms, " or ") {
+                ids.push(format!("-{}", id_text(t)?));
+            }
+        }
+        f.event_ids = ids.join(",");
+        // The proof that nothing was missed: the boxes give the same query back.
+        (squeeze(&f.query_list(paths, &|_| None)) == squeeze(xml)).then_some(f)
+    }
+
+    fn read_term(&mut self, part: &str, ids: &mut Vec<String>) -> Option<()> {
+        let inside = |open: &str, close: char| part.strip_prefix(open)?.strip_suffix(close);
+        if let Some(names) = inside("Provider[", ']') {
+            for t in split_top(names, " or ") {
+                self.sources.push(quoted(t, "@Name")?);
+            }
+        } else if let Some(mask) = inside("band(Keywords,", ')') {
+            let mut mask: u64 = mask.parse().ok()?;
+            for (name, bit) in STANDARD_KEYWORDS {
+                if mask & bit != 0 {
+                    self.keywords.push(name.to_string());
+                    mask &= !bit;
+                }
+            }
+            if mask != 0 {
+                self.keywords.push(format!("{mask:#x}"));
+            }
+        } else if let Some(t) = inside("TimeCreated[", ']') {
+            if let Some(ms) = t.strip_prefix("timediff(@SystemTime) <= ") {
+                let hours = u32::try_from(ms.parse::<u64>().ok()? / 3_600_000).ok()?;
+                // Only the choices the Logged box offers.
+                LOGGED_CHOICES.iter().find(|(_, h)| *h == hours)?;
+                self.logged = Logged::LastHours(hours);
+            } else {
+                let (a, b) = t.split_once(" and ")?;
+                self.logged = Logged::Range {
+                    from: Some(parse_iso(&quoted(a, "@SystemTime>")?)?),
+                    to: Some(parse_iso(&quoted(b, "@SystemTime<")?)?),
+                };
+            }
+        } else if let Some(sids) = inside("Security[", ']') {
+            for t in split_top(sids, " or ") {
+                self.users.push(quoted(t, "@UserID")?);
+            }
+        } else {
+            for t in split_top(inside("(", ')')?, " or ") {
+                if let Some(n) = t.strip_prefix("Level=") {
+                    self.levels.push(match n {
+                        "1" => Level::Critical,
+                        "2" => Level::Error,
+                        "3" => Level::Warning,
+                        "4" => Level::Information,
+                        "5" => Level::Verbose,
+                        "0" => continue, // comes with Information
+                        _ => return None,
+                    });
+                } else if let Some(n) = t.strip_prefix("Task=") {
+                    self.tasks.push(n.parse::<u16>().ok()?.to_string());
+                } else if t.starts_with("Computer=") {
+                    self.computers.push(quoted(t, "Computer")?);
+                } else {
+                    ids.push(id_text(t)?);
+                }
+            }
+        }
+        Some(())
+    }
+}
+
 /// Builds `<QueryList>` XML with one Select (and optionally one Suppress) per log.
 pub fn query_list(paths: &[String], select: &str, suppress: Option<&str>) -> String {
     let first = paths.first().map(String::as_str).unwrap_or("");
@@ -515,6 +669,60 @@ impl Compiled {
 mod tests {
     use super::*;
     use crate::fake::fake_row;
+
+    #[test]
+    fn filters_come_back_from_their_query() {
+        let paths = ["Application".to_string(), "A & B/Admin".to_string()];
+        let t = utc_to_filetime(2026, 12, 21, 10, 30, 5);
+        let full = Filter {
+            logged: Logged::Range {
+                from: Some(t),
+                to: Some(t + 36_000_000_000),
+            },
+            levels: vec![Level::Error, Level::Information],
+            event_ids: "1,5-99,-76,-80-82".into(),
+            sources: vec!["Service Control Manager".into(), "R&D".into()],
+            tasks: vec!["7".into()],
+            keywords: vec!["Audit Success".into(), "0x8000000000000000".into()],
+            users: vec!["S-1-5-18".into()],
+            computers: vec!["pc and or (1)".into()],
+        };
+        let day = Filter {
+            logged: Logged::LastHours(24),
+            ..Default::default()
+        };
+        let excluded = Filter {
+            event_ids: "-4".into(),
+            ..Default::default()
+        };
+        for f in [full, day, excluded, Filter::default()] {
+            let xml = f.query_list(&paths, &|_| None);
+            assert_eq!(
+                Filter::from_query_list(&xml, &paths).as_ref(),
+                Some(&f),
+                "{xml}"
+            );
+        }
+    }
+
+    #[test]
+    fn queries_the_boxes_cannot_show_stay_xml() {
+        let paths = ["Application".to_string()];
+        for q in [
+            "*[System[(Level=2)]] and *[EventData[Data='x']]",
+            "*[System[(Level=9)]]",
+            "*[System[(EventID=1) or (EventID=2)]]",
+            "*[System[TimeCreated[timediff(@SystemTime) <= 7200000]]]",
+            "*[System[TimeCreated[@SystemTime>='2026-12-21T10:30:05.000Z']]]",
+            "*[System[Provider[@Name='a,b']]]",
+            "*[System[(",
+            "",
+        ] {
+            let xml = query_list(&paths, q, None);
+            assert_eq!(Filter::from_query_list(&xml, &paths), None, "{q}");
+        }
+        assert_eq!(Filter::from_query_list("nonsense", &paths), None);
+    }
 
     #[test]
     fn event_ids_parse_like_builtin_dialog() {
