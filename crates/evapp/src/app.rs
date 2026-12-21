@@ -1830,6 +1830,15 @@ fn move_selection(a: &App, delta: i32) {
     select_row(a, next);
 }
 
+/// Whether the list has an event above (-1) or below (+1) the selected one.
+fn can_move_selection(a: &App, delta: i32) -> bool {
+    a.selected
+        .get()
+        .and_then(|p| a.engine.row_of(p))
+        .and_then(|row| row.checked_add_signed(delta as i64))
+        .is_some_and(|row| row < a.engine.rows())
+}
+
 fn show_properties(a: &App) {
     if a.selected.get().is_none() || a.props_open.get() {
         return;
@@ -1840,6 +1849,7 @@ fn show_properties(a: &App) {
         step: Box::new(|d| {
             with_app(|a| move_selection(a, d));
         }),
+        can_step: Box::new(|d| with_app(|a| can_move_selection(a, d)).unwrap_or(false)),
         copy: Box::new(|xml| {
             with_app(|a| copy_selected(a, xml));
         }),

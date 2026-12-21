@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Controls::NMHDR;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
 
@@ -305,6 +305,16 @@ pub fn enable(dlg: HWND, id: u16, on: bool) {
     unsafe {
         let _ = EnableWindow(item(dlg, id), on);
     }
+}
+
+pub fn has_focus(dlg: HWND, id: u16) -> bool {
+    // SAFETY: no arguments; the handle is only compared.
+    unsafe { GetFocus() == item(dlg, id) }
+}
+
+/// Moves the focus the way Tab does, so the default button follows.
+pub fn focus(dlg: HWND, id: u16) {
+    send(dlg, WM_NEXTDLGCTL, item(dlg, id).0 as usize, 1);
 }
 
 pub fn combo_add(dlg: HWND, id: u16, text: &str) {

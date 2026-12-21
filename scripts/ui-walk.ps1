@@ -1472,7 +1472,20 @@ if ($d) {
     Press-Button $d 121 | Out-Null; Start-Sleep -Milliseconds 600
     $popped = Handle-Popups 'Previous on the first event' @(1) $null 0 $d
     Watch 'Previous on the first event'
-    if ([W]::IsWindowEnabled([W]::GetDlgItem($d, 121))) { Finding polish "Event Properties: Previous stays enabled on the first event (clicking it does nothing)" }
+    Check (-not [W]::IsWindowEnabled([W]::GetDlgItem($d, 121)) -and [W]::IsWindowEnabled([W]::GetDlgItem($d, 122))) 'Event Properties: only Previous is greyed on the first event'
+    # Previous reaches the first event and is greyed while it has the focus; the keyboard has to keep working.
+    Press-Button $d 122 | Out-Null; Start-Sleep -Milliseconds 400
+    Press-Button $d 121 | Out-Null; Start-Sleep -Milliseconds 400
+    $at = [W]::ListSelected($script:list)
+    [W]::Key(0x20, $false, $false, $false); Start-Sleep -Milliseconds 400
+    Check ($at -eq 0 -and [W]::ListSelected($script:list) -eq 1) 'Event Properties: the keyboard moves on to Next when Previous is greyed' "row $at, then row $([W]::ListSelected($script:list)) after Space"
+    Close-Window $d
+}
+[W]::Front($script:main); Click-Window $script:list; [W]::Key(0x23, $false, $false, $false); Start-Sleep -Milliseconds 400
+Invoke-Menu 'Event Properties'
+$d = Find-Dialog 'Event Properties'
+if ($d) {
+    Check ([W]::IsWindowEnabled([W]::GetDlgItem($d, 121)) -and -not [W]::IsWindowEnabled([W]::GetDlgItem($d, 122))) 'Event Properties: only Next is greyed on the last event'
     Close-Window $d
 }
 

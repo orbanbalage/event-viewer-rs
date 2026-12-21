@@ -558,6 +558,8 @@ pub struct PropertiesSource {
     pub text: Box<dyn Fn(u8) -> String>,
     /// Moves the list selection by -1 or +1.
     pub step: Box<dyn Fn(i32)>,
+    /// Whether there is an event above (-1) or below (+1) the selected one.
+    pub can_step: Box<dyn Fn(i32) -> bool>,
     /// Copies the selected event (as XML if true).
     pub copy: Box<dyn Fn(bool)>,
 }
@@ -570,6 +572,27 @@ struct PropertiesDlg {
 impl PropertiesDlg {
     fn show(&self, dlg: HWND) {
         set_text(dlg, P_TEXT, &(self.source.text)(self.mode));
+        self.enable_steps(dlg);
+    }
+
+    /// Greys Previous on the first event and Next on the last one.
+    fn enable_steps(&self, dlg: HWND) {
+        let steps = [(P_PREV, -1, P_NEXT), (P_NEXT, 1, P_PREV)];
+        let can = steps.map(|(_, d, _)| (self.source.can_step)(d));
+        for ((id, _, _), on) in steps.into_iter().zip(can) {
+            if on {
+                enable(dlg, id, true);
+            }
+        }
+        for (i, (id, _, other)) in steps.into_iter().enumerate() {
+            if !can[i] {
+                // A greyed button must not keep the focus, or the keyboard stops working.
+                if has_focus(dlg, id) {
+                    focus(dlg, if can[1 - i] { other } else { IDOK_ });
+                }
+                enable(dlg, id, false);
+            }
+        }
     }
 }
 
