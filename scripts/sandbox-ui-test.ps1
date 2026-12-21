@@ -88,12 +88,21 @@ Copy-Item (Join-Path $root 'scripts\ui-walk\Win32.cs') (Join-Path $stage 'script
 $guest = 'C:\apps\event-viewer-rs'
 $guestOut = 'C:\sbx\out\ui-walk'
 $code = 2
+$turn = $null
 $mine = $null   # the id of the sandbox this script started; only that one is ever stopped
 try {
     if (-not $Reuse) {
         Write-Host 'Booting a fresh Windows Sandbox...'
         # firewall: no outbound traffic is needed, and Smart App Control is off so the unsigned build can run.
         $until = (Get-Date).AddMinutes($WaitMinutes)
+        # Runs of this script take turns, held until the sandbox is gone; two starts at once break each other.
+        while (-not $turn) {
+            try { $turn = [IO.File]::Open((Join-Path ([IO.Path]::GetTempPath()) 'event-viewer-rs-sandbox.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
+            catch [IO.IOException] {
+                if ((Get-Date) -gt $until) { throw 'Another run of this script still has its turn' }
+                Start-Sleep -Seconds 5
+            }
+        }
         while (-not $mine) {
             Wait-SandboxFree $until
             $said = Sbx start --network firewall --memory 4096
@@ -133,5 +142,6 @@ try {
         if ($now -eq $mine) { Sbx stop | Out-Null }
     }
     Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+    if ($turn) { $turn.Dispose() }
 }
 exit $code
