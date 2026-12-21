@@ -1382,8 +1382,19 @@ $fd = Find-FileDialog
 if ($fd) {
     Fill-FileDialog $fd (Join-Path $files 'typed-name.csv') | Out-Null
     Wait-Quiet | Out-Null; Start-Sleep -Seconds 2
-    if (Test-Path (Join-Path $files 'typed-name.csv.evtx')) { Finding polish "Typing 'name.csv' in Save As (type left at Event Files) saves 'name.csv.evtx' instead of a CSV" }
-    elseif (Test-Path (Join-Path $files 'typed-name.csv')) { Pass 'Typing name.csv in Save As saves a .csv' }
+    $typed = Join-Path $files 'typed-name.csv'
+    $rows = if (Test-Path $typed) { @(Import-Csv $typed).Count } else { -1 }
+    Check ($rows -eq [W]::ListCount($script:list) -and -not (Test-Path "$typed.evtx")) "Typing 'name.csv' in Save As saves a CSV, whatever the chosen type" "$rows rows; $((Get-ChildItem $files -Filter 'typed-name*').Name -join ', ')"
+}
+# A name without an extension: the added one may lead to a file that is already there.
+$old = Join-Path $files 'no-extension.evtx'; Set-Content $old 'old'
+Invoke-Menu 'Save Filtered Events As...'
+$fd = Find-FileDialog
+if ($fd) {
+    Fill-FileDialog $fd (Join-Path $files 'no-extension') | Out-Null
+    Wait-Quiet | Out-Null; Start-Sleep -Seconds 1
+    Check ("$script:fileDialogSaid" -match 'already exists') 'Save As asks before replacing a file when it adds the extension itself' "$script:fileDialogSaid"
+    Check ((Get-Item $old).Length -gt 100) 'Answering Yes replaces the file' "$((Get-Item $old).Length) bytes"
 }
 Invoke-Menu 'Clear Filter'; Wait-Until { (Status) -notmatch 'Filtered' } 15 | Out-Null
 Check ((Status) -notmatch 'Filtered') 'Clear Filter shows every event' (Status)

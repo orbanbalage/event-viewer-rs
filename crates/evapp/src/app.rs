@@ -1713,7 +1713,12 @@ fn file_dialog(
         lpstrFile: PWSTR(buf.as_mut_ptr()),
         nMaxFile: buf.len() as u32,
         lpstrTitle: PCWSTR(title.as_ptr()),
-        lpstrDefExt: PCWSTR(ext.as_ptr()),
+        // Without a default extension the dialog leaves the typed name alone.
+        lpstrDefExt: if default_ext.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(ext.as_ptr())
+        },
         Flags: flags,
         ..Default::default()
     };
@@ -1863,6 +1868,23 @@ fn find(a: &App, ask: bool) {
     a.engine.find(&text, from, down);
 }
 
+/// The file and format to save as: a known extension in the typed name decides, otherwise the chosen type
+/// (1-based) does, and its extension is added.
+fn export_target(typed: &str, index: u32) -> (String, ExportFormat) {
+    const TYPES: [(&str, ExportFormat); 4] = [
+        (".evtx", ExportFormat::Evtx),
+        (".xml", ExportFormat::Xml),
+        (".txt", ExportFormat::Txt),
+        (".csv", ExportFormat::Csv),
+    ];
+    let lower = typed.to_ascii_lowercase();
+    if let Some((_, format)) = TYPES.iter().find(|(ext, _)| lower.ends_with(ext)) {
+        return (typed.to_string(), *format);
+    }
+    let (ext, format) = TYPES[(index.max(1) as usize - 1).min(TYPES.len() - 1)];
+    (format!("{typed}{ext}"), format)
+}
+
 fn save_events(a: &App, filtered: bool) {
     if a.current.borrow().is_none() {
         return;
@@ -1872,29 +1894,35 @@ fn save_events(a: &App, filtered: bool) {
         .chars()
         .map(|c| if "\\/:*?\"<>|".contains(c) { '-' } else { c })
         .collect::<String>();
-    let Some((mut path, index)) = file_dialog(
-        a.hwnd,
-        true,
-        if filtered {
-            "Save Filtered Events As"
-        } else {
-            "Save All Events As"
-        },
-        "Event Files (*.evtx)|*.evtx|XML (*.xml)|*.xml|Text (Tab delimited) (*.txt)|*.txt|CSV (Comma delimited) (*.csv)|*.csv",
-        "evtx",
-        &name,
-    ) else {
-        return;
+    let (path, format) = loop {
+        let Some((typed, index)) = file_dialog(
+            a.hwnd,
+            true,
+            if filtered {
+                "Save Filtered Events As"
+            } else {
+                "Save All Events As"
+            },
+            "Event Files (*.evtx)|*.evtx|XML (*.xml)|*.xml|Text (Tab delimited) (*.txt)|*.txt|CSV (Comma delimited) (*.csv)|*.csv",
+            "",
+            &name,
+        ) else {
+            return;
+        };
+        let (path, format) = export_target(&typed, index);
+        // The dialog asks before replacing the name as typed; the added extension can lead to another file.
+        if path == typed
+            || !std::path::Path::new(&path).exists()
+            || dialog::message(
+                a.hwnd,
+                &format!("{path} already exists.\nDo you want to replace it?"),
+                "Save Events",
+                MB_YESNO | MB_ICONWARNING,
+            ) == IDYES
+        {
+            break (path, format);
+        }
     };
-    let (format, ext) = match index {
-        2 => (ExportFormat::Xml, ".xml"),
-        3 => (ExportFormat::Txt, ".txt"),
-        4 => (ExportFormat::Csv, ".csv"),
-        _ => (ExportFormat::Evtx, ".evtx"),
-    };
-    if !path.to_ascii_lowercase().ends_with(ext) {
-        path.push_str(ext);
-    }
     set_status(a, 2, "Saving…");
     a.engine.export(path, format, filtered);
 }
