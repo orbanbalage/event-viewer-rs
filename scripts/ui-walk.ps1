@@ -1754,6 +1754,15 @@ foreach ($it in $items) {
         if ($sel -ne [IntPtr]::Zero) { Finding glitch "Clicking tree node '$($it.path)' selected '$([W]::TreeText($script:tree, $sel))' instead" }
     }
 }
+# A folder has no events of its own, so nothing of the log before it may stay on screen.
+Select-Tree 'Windows Logs/Application' | Out-Null; Wait-Rows | Out-Null; Select-Row 0
+Select-Tree 'Applications and Services Logs' | Out-Null; Wait-Quiet | Out-Null; Start-Sleep -Milliseconds 500
+Shot 'folder-selected' | Out-Null
+Check ([W]::ListCount($script:list) -eq 0 -and -not [W]::GetText($script:detail) -and (Status) -match 'Select a log') 'Selecting a folder empties the list and the detail pane' "$([W]::ListCount($script:list)) rows; $(Status)"
+$off = @('Refresh', 'Filter Current Log...', 'Find...', 'Save All Events As...', 'Event Properties' | Where-Object { (Menu-Item $_).enabled })
+Check (-not $off.Count) 'The commands that need a log are greyed for a folder' "still enabled: $($off -join ', ')"
+Select-Tree 'Windows Logs/Application' | Out-Null
+Check ((Wait-Rows) -and [W]::ListCount($script:list) -gt 0) 'Going back to the log shows its events again' (Status)
 if ($slow.Count) { Finding polish "These logs took over 9 s to settle: $($slow[0..([math]::Min(9, $slow.Count - 1))] -join ', ')" }
 Pass "clicked $([math]::Min($items.Count, $MaxTreeItems)) tree nodes"
 Shot 'tree-walked' | Out-Null

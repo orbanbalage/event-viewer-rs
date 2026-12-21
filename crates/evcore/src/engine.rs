@@ -491,6 +491,15 @@ impl Engine {
     /// Starts opening a log and returns its generation. Everything about the previous log is dropped, including
     /// any filter; the sort order is kept.
     pub fn open(&self, log: LogId) -> u64 {
+        self.reset(Some(log))
+    }
+
+    /// Closes the open log and returns the new generation: no rows, and nothing more is read.
+    pub fn close(&self) -> u64 {
+        self.reset(None)
+    }
+
+    fn reset(&self, open: Option<LogId>) -> u64 {
         let mut s = self.inner.lock();
         s.generation += 1;
         s.log = None;
@@ -513,7 +522,9 @@ impl Engine {
         s.view_pending = false;
         s.view_seq += 1;
         s.labels.clear();
-        s.push(Priority::Open, JobKind::Open(log));
+        if let Some(log) = open {
+            s.push(Priority::Open, JobKind::Open(log));
+        }
         let generation = s.generation;
         drop(s);
         self.inner.find_seq.fetch_add(1, Ordering::SeqCst);

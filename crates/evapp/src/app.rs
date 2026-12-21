@@ -804,6 +804,9 @@ fn update_sort_arrows(a: &App) {
 }
 
 fn on_column_click(a: &App, subitem: i32) {
+    if a.current.borrow().is_none() {
+        return;
+    }
     let Some(column) = a.columns.borrow().get(subitem as usize).copied() else {
         return;
     };
@@ -912,6 +915,22 @@ fn redraw_positions(a: &App, first: u64, last: u64) {
 
 fn open_log(a: &App, log: LogId) {
     let generation = a.engine.open(log.clone());
+    show_nothing(a, generation);
+    set_status(a, 2, &format!("Opening {log}…"));
+    *a.current.borrow_mut() = Some(log);
+}
+
+/// Closes the open log, for a tree item that is only a folder.
+fn close_log(a: &App) {
+    a.pending_admin.set(false);
+    *a.current_target.borrow_mut() = None;
+    show_nothing(a, a.engine.close());
+    *a.current.borrow_mut() = None;
+    set_status(a, 2, "Select a log to see its events.");
+}
+
+/// Empties the list, the detail pane and the status bar for a new engine generation.
+fn show_nothing(a: &App, generation: u64) {
     a.generation.set(generation);
     a.selected.set(None);
     *a.reselect.borrow_mut() = None;
@@ -919,12 +938,10 @@ fn open_log(a: &App, log: LogId) {
     a.details_requested.set(None);
     a.searching.set(false);
     a.spec.borrow_mut().filter = ViewFilter::None;
-    *a.current.borrow_mut() = Some(log.clone());
     set_item_count(a, 0, false);
     set_detail(a, "");
     set_status(a, 0, "");
     set_status(a, 1, "");
-    set_status(a, 2, &format!("Opening {log}…"));
 }
 
 fn open_target(a: &App, target: Target) {
@@ -2158,6 +2175,7 @@ fn update_menu_state(a: &App) {
             );
         }
     };
+    set(IDM_REFRESH, open);
     set(IDM_SAVE_ALL, open);
     set(IDM_SAVE_FILTERED, filtered);
     set(IDM_FILTER, open);
@@ -2257,6 +2275,11 @@ unsafe fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
         } else if hdr.hwndFrom == a.tree && hdr.code == TVN_SELCHANGEDW {
             let nm = &*(lparam.0 as *const NMTREEVIEWW);
             let index = nm.itemNew.lParam.0;
+            // Only when the user picks a folder; rebuilding the tree moves the selection too.
+            let by_user = nm.action == TVC_BYMOUSE || nm.action == TVC_BYKEYBOARD;
+            if index == 0 && by_user && a.current_target.borrow().is_some() {
+                close_log(a);
+            }
             if index > 0 {
                 let target = a.targets.borrow().get(index as usize - 1).cloned();
                 // Compare in its own statement so the borrow ends before open_target borrows mutably.
