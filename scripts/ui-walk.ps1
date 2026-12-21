@@ -527,7 +527,12 @@ function Check-Layout($h, $label) {
             if ($keys.ContainsKey($c)) { Finding polish "$label`: '$(Strip-Mnemonic $t)' and '$(Strip-Mnemonic $keys[$c])' share the access key Alt+$c" } else { $keys[$c] = $t }
         }
     }
-    $noKey = @($visible | Where-Object { $cls = [W]::ClassName($_); $t = [W]::GetText($_); $t -and $t -notmatch '&' -and (($cls -eq 'Static' -and $t.Trim().EndsWith(':')) -or ($cls -eq 'Button' -and (([W]::Style($_) -band 0xF) -in 2, 3, 5, 6, 9)) -or ($cls -eq 'Button' -and ([W]::Style($_) -band 0xF) -in 0, 1 -and [W]::GetDlgCtrlID($_) -notin 1, 2)) } | ForEach-Object { Strip-Mnemonic ([W]::GetText($_)) })
+    # A label above check boxes or option buttons is a heading; those have keys of their own.
+    $headings = @(for ($i = 0; $i -lt $visible.Count - 1; $i++) {
+        $next = $visible[$i + 1]
+        if ([W]::ClassName($visible[$i]) -eq 'Static' -and [W]::ClassName($next) -eq 'Button' -and ([W]::Style($next) -band 0xF) -in 2, 3, 5, 6, 9) { $visible[$i] }
+    })
+    $noKey = @($visible | Where-Object { $_ -notin $headings } | Where-Object { $cls = [W]::ClassName($_); $t = [W]::GetText($_); $t -and $t -notmatch '&' -and (($cls -eq 'Static' -and $t.Trim().EndsWith(':')) -or ($cls -eq 'Button' -and (([W]::Style($_) -band 0xF) -in 2, 3, 5, 6, 9)) -or ($cls -eq 'Button' -and ([W]::Style($_) -band 0xF) -in 0, 1 -and [W]::GetDlgCtrlID($_) -notin 1, 2)) } | ForEach-Object { Strip-Mnemonic ([W]::GetText($_)) })
     if ($noKey.Count) { Finding polish ("{0}: no access key (Alt+letter) on: {1}" -f $label, ($noKey -join ', ')) }
 
     # Default button and margins.

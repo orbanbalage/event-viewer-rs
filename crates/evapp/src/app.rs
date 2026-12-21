@@ -426,8 +426,8 @@ unsafe fn build_menu() -> HMENU {
         sep(action);
         item(action, IDM_CREATE_VIEW, w!("Create Custom &View..."));
         item(action, IDM_EDIT_VIEW, w!("E&dit Custom View..."));
-        item(action, IDM_DELETE_VIEW, w!("Delete Custom View"));
-        item(action, IDM_EXPORT_VIEW, w!("Export Custom View..."));
+        item(action, IDM_DELETE_VIEW, w!("Delete C&ustom View"));
+        item(action, IDM_EXPORT_VIEW, w!("Export Cu&stom View..."));
         sep(action);
         item(action, IDM_CLEAR_LOG, w!("Clear L&og..."));
         item(action, IDM_LOG_PROPERTIES, w!("Log &Properties"));
@@ -999,6 +999,10 @@ fn try_reselect(a: &App) {
     let Some((pos, event)) = moved else { return };
     let Some(key) = event_key(a, pos) else { return };
     let row = (key == event).then(|| a.engine.row_of(pos)).flatten();
+    // The first page can arrive before `Opened`, while the list still has no rows to select.
+    if row.is_some_and(|r| r >= send(a.list, LVM_GETITEMCOUNT, 0, 0) as u64) {
+        return;
+    }
     *a.reselect.borrow_mut() = None;
     if let Some(row) = row {
         select_row(a, row);
@@ -1210,6 +1214,7 @@ fn handle_notices(a: &App) {
                 set_status(a, 2, &log_name(a));
                 set_item_count(a, a.engine.rows(), false);
                 update_count(a);
+                try_reselect(a);
             }
             Notice::OpenFailed { generation, error } if generation == current => {
                 set_status(a, 2, &error.message);

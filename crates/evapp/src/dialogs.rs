@@ -35,6 +35,31 @@ const F_NAME: u16 = 150;
 const F_DESC: u16 = 151;
 const F_LOGS: u16 = 152;
 
+/// Event levels and column names with their access keys. The letters are unique within the dialog that shows them.
+fn key_label(name: &str) -> &str {
+    match name {
+        "Critical" => "&Critical",
+        "Warning" => "&Warning",
+        "Verbose" => "Ver&bose",
+        "Error" => "Err&or",
+        "Information" => "&Information",
+        "Level" => "&Level",
+        "Date and Time" => "&Date and Time",
+        "Source" => "&Source",
+        "Event ID" => "&Event ID",
+        "Task Category" => "&Task Category",
+        "User" => "&User",
+        "Operational Code" => "&Operational Code",
+        "Log" => "Lo&g",
+        "Computer" => "&Computer",
+        "Process ID" => "&Process ID",
+        "Thread ID" => "T&hread ID",
+        "Keywords" => "&Keywords",
+        "Record ID" => "&Record ID",
+        other => other,
+    }
+}
+
 const ALL_IDS: &str = "<All Event IDs>";
 const ALL_USERS: &str = "<All Users>";
 const ALL_COMPUTERS: &str = "<All Computers>";
@@ -313,17 +338,17 @@ pub fn filter(owner: HWND, input: FilterInput) -> Option<FilterOutput> {
     let top: i16 = if is_view { 58 } else { 7 };
     let mut t = Template::new(title, 330, top + 271);
     if is_view {
-        t.label("Name:", 7, 9, 60, 10)
+        t.label("&Name:", 7, 9, 60, 10)
             .item("EDIT", "", F_NAME, EDIT, 75, 7, 248, 13)
-            .label("Description:", 7, 25, 60, 10)
+            .label("&Description:", 7, 25, 60, 10)
             .item("EDIT", "", F_DESC, EDIT, 75, 23, 248, 13)
-            .label("Logs (comma-separated):", 7, 41, 66, 18)
+            .label("&Logs (comma-separated):", 7, 41, 66, 18)
             .item("EDIT", "", F_LOGS, EDIT, 75, 39, 248, 13);
     }
     let y = top;
-    t.label("Logged:", 7, y + 2, 60, 10)
+    t.label("Lo&gged:", 7, y + 2, 60, 10)
         .item("COMBOBOX", "", F_LOGGED, COMBO_LIST, 75, y, 120, 120)
-        .label("From:", 75, y + 19, 22, 10)
+        .label("&From:", 75, y + 19, 22, 10)
         .item(
             "SysDateTimePick32",
             "",
@@ -334,7 +359,7 @@ pub fn filter(owner: HWND, input: FilterInput) -> Option<FilterOutput> {
             95,
             13,
         )
-        .label("To:", 203, y + 19, 14, 10)
+        .label("&To:", 203, y + 19, 14, 10)
         .item(
             "SysDateTimePick32",
             "",
@@ -351,7 +376,7 @@ pub fn filter(owner: HWND, input: FilterInput) -> Option<FilterOutput> {
         let (cx, cy) = (cols[i % 3], y + 36 + (i / 3) as i16 * 12);
         t.item(
             "BUTTON",
-            label,
+            key_label(label),
             F_LEVEL + i as u16,
             CHECKBOX,
             cx,
@@ -361,9 +386,9 @@ pub fn filter(owner: HWND, input: FilterInput) -> Option<FilterOutput> {
         );
     }
     let y = y + 64;
-    t.label("Event sources:", 7, y + 2, 66, 10)
+    t.label("Event &sources:", 7, y + 2, 66, 10)
         .item("COMBOBOX", "", F_SOURCES, COMBO_EDIT, 75, y, 248, 120)
-        .label("Event IDs:", 7, y + 20, 66, 10)
+        .label("&Event IDs:", 7, y + 20, 66, 10)
         .item("EDIT", "", F_IDS, EDIT, 75, y + 18, 248, 13)
         .label(
             "Example: 1,3,5-99,-76  (ranges allowed; a minus sign excludes)",
@@ -372,17 +397,17 @@ pub fn filter(owner: HWND, input: FilterInput) -> Option<FilterOutput> {
             248,
             10,
         )
-        .label("Task category:", 7, y + 49, 66, 10)
+        .label("T&ask category:", 7, y + 49, 66, 10)
         .item("EDIT", "", F_TASKS, EDIT, 75, y + 47, 248, 13)
-        .label("Keywords:", 7, y + 65, 66, 10)
+        .label("&Keywords:", 7, y + 65, 66, 10)
         .item("COMBOBOX", "", F_KEYWORDS, COMBO_EDIT, 75, y + 63, 248, 120)
-        .label("User:", 7, y + 81, 66, 10)
+        .label("&User:", 7, y + 81, 66, 10)
         .item("EDIT", "", F_USERS, EDIT, 75, y + 79, 248, 13)
-        .label("Computer(s):", 7, y + 97, 66, 10)
+        .label("Com&puter(s):", 7, y + 97, 66, 10)
         .item("EDIT", "", F_COMPUTERS, EDIT, 75, y + 95, 248, 13)
         .item(
             "BUTTON",
-            "Edit query manually (XML)",
+            "Edit query &manually (XML)",
             F_MANUAL,
             CHECKBOX,
             7,
@@ -392,7 +417,7 @@ pub fn filter(owner: HWND, input: FilterInput) -> Option<FilterOutput> {
         )
         .item("EDIT", "", F_XML, MULTILINE, 7, y + 128, 316, 52);
     let by = y + 186;
-    t.button("Clear", F_CLEAR, 7, by, 50)
+    t.button("Clea&r", F_CLEAR, 7, by, 50)
         .button("OK", IDOK_, 219, by, 50)
         .button("Cancel", IDCANCEL_, 273, by, 50);
     let h = Rc::new(RefCell::new(FilterDlg {
@@ -437,7 +462,7 @@ impl Handler for FindDlg {
 /// Asks what to find. Returns (text, search down).
 pub fn find(owner: HWND, text: &str, down: bool) -> Option<(String, bool)> {
     let mut t = Template::new("Find", 260, 62);
-    t.label("Find what:", 7, 9, 45, 10)
+    t.label("Fi&nd what:", 7, 9, 45, 10)
         .item("EDIT", "", FIND_TEXT, EDIT, 55, 7, 145, 13)
         .item("BUTTON", "Direction", 0xFFFF, GROUP, 55, 24, 100, 30)
         .item("BUTTON", "&Up", FIND_UP, RADIO_FIRST, 62, 36, 35, 10)
@@ -520,7 +545,7 @@ pub fn columns(owner: HWND, current: &[Column]) -> Option<Vec<Column>> {
         let y = 7 + (i / 2) as i16 * 13;
         t.item(
             "BUTTON",
-            c.title(),
+            key_label(c.title()),
             COL_FIRST + i as u16,
             CHECKBOX,
             x,
@@ -530,7 +555,7 @@ pub fn columns(owner: HWND, current: &[Column]) -> Option<Vec<Column>> {
         );
     }
     let by = 12 + rows * 13;
-    t.button("Restore Defaults", COL_DEFAULTS, 7, by, 70)
+    t.button("Restore De&faults", COL_DEFAULTS, 7, by, 70)
         .button("OK", IDOK_, 109, by, 50)
         .button("Cancel", IDCANCEL_, 163, by, 50);
     let h = Rc::new(RefCell::new(ColumnsDlg {
@@ -626,10 +651,10 @@ impl Handler for PropertiesDlg {
 /// The Event Properties window for the selected event. Returns the last view mode used.
 pub fn properties(owner: HWND, mode: u8, source: PropertiesSource) -> u8 {
     let mut t = Template::new("Event Properties", 400, 290);
-    t.item("BUTTON", "General", P_GENERAL, RADIO_FIRST, 7, 7, 50, 10)
+    t.item("BUTTON", "&General", P_GENERAL, RADIO_FIRST, 7, 7, 50, 10)
         .item(
             "BUTTON",
-            "Details: Friendly View",
+            "Details: &Friendly View",
             P_FRIENDLY,
             RADIO,
             62,
@@ -637,7 +662,7 @@ pub fn properties(owner: HWND, mode: u8, source: PropertiesSource) -> u8 {
             95,
             10,
         )
-        .item("BUTTON", "Details: XML View", P_XML, RADIO, 160, 7, 85, 10)
+        .item("BUTTON", "Details: &XML View", P_XML, RADIO, 160, 7, 85, 10)
         .item(
             "EDIT",
             "",
@@ -781,9 +806,9 @@ impl Handler for LogPropsDlg {
 /// Log Properties for one log. Returns what the user chose to do.
 pub fn log_properties(owner: HWND, props: LogProperties) -> Option<LogPropsResult> {
     let mut t = Template::new("Log Properties", 320, 222);
-    t.label("Full Name:", 7, 9, 50, 10)
+    t.label("Full &Name:", 7, 9, 50, 10)
         .item("EDIT", "", L_NAME, EDIT_READONLY, 60, 7, 253, 13)
-        .label("Log path:", 7, 25, 50, 10)
+        .label("Log &path:", 7, 25, 50, 10)
         .item("EDIT", "", L_PATH, EDIT_READONLY, 60, 23, 253, 13)
         .item("EDIT", "", L_INFO, TEXT, 7, 42, 306, 60)
         .item(
@@ -796,12 +821,12 @@ pub fn log_properties(owner: HWND, props: LogProperties) -> Option<LogPropsResul
             150,
             10,
         )
-        .label("Maximum log size (KB):", 7, 126, 90, 10)
+        .label("&Maximum log size (KB):", 7, 126, 90, 10)
         .item("EDIT", "", L_MAX, EDIT, 100, 124, 70, 13)
         .label("When maximum event log size is reached:", 7, 144, 200, 10)
         .item(
             "BUTTON",
-            "Overwrite events as needed (oldest events first)",
+            "&Overwrite events as needed (oldest events first)",
             L_OVERWRITE,
             RADIO_FIRST,
             14,
@@ -811,7 +836,7 @@ pub fn log_properties(owner: HWND, props: LogProperties) -> Option<LogPropsResul
         )
         .item(
             "BUTTON",
-            "Archive the log when full, do not overwrite events",
+            "&Archive the log when full, do not overwrite events",
             L_ARCHIVE,
             RADIO,
             14,
@@ -821,7 +846,7 @@ pub fn log_properties(owner: HWND, props: LogProperties) -> Option<LogPropsResul
         )
         .item(
             "BUTTON",
-            "Do not overwrite events (Clear logs manually)",
+            "&Do not overwrite events (Clear logs manually)",
             L_KEEP,
             RADIO,
             14,
@@ -829,7 +854,7 @@ pub fn log_properties(owner: HWND, props: LogProperties) -> Option<LogPropsResul
             290,
             10,
         )
-        .button("Clear Log", L_CLEAR, 7, 201, 60)
+        .button("C&lear Log", L_CLEAR, 7, 201, 60)
         .button("OK", IDOK_, 209, 201, 50)
         .button("Cancel", IDCANCEL_, 263, 201, 50);
     let h = Rc::new(RefCell::new(LogPropsDlg {
