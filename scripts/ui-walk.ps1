@@ -739,6 +739,9 @@ function Explore-Dialog($dlg, $title, [scriptblock]$Reopen) {
     }
     if ([W]::IsWindow($dlg)) {
         $never = @([W]::Children($dlg) | Where-Object { [W]::GetParent($_) -eq $dlg -and [W]::IsWindowVisible($_) -and [W]::ClassName($_) -ne 'Static' -and -not $everEnabled.ContainsKey([W]::GetDlgCtrlID($_)) } | ForEach-Object { Describe $_ })
+        # Windows cannot turn classic logs off, so the box is greyed for them. The log properties section
+        # checks that, and turns another log off with the box.
+        if ($title -eq 'Log Properties') { $never = @($never | Where-Object { (Strip-Mnemonic $_) -notmatch 'Enable logging' }) }
         if ($never.Count) { Finding polish "Dialog '$title': never enabled while every other control was tried: $($never -join ', ') (unused element?)" }
         Shot "dialog-$title-after-clicks" $dlg | Out-Null
     }
