@@ -1618,11 +1618,27 @@ if ($d) {
     $popped = Handle-Popups 'log size abc' @(1) $null 0 $d
     Check (@($popped | Where-Object { $_ -match 'message' }).Count -and [W]::IsWindow($d)) 'Log Properties refuses a size that is not a number' ($popped -join ' | ')
     if ($Safe) { Close-Window $d } else {
-        $popped = @(); [W]::SetText($max, '30720'); Press-Button $d 1 | Out-Null
+        Check (-not [W]::IsWindowEnabled([W]::GetDlgItem($d, 110))) 'Enable logging is greyed for a classic log, which Windows never turns off'
+        $popped = @(); [W]::SetText($max, '30720'); Press-Button $d 113 | Out-Null; Press-Button $d 1 | Out-Null
         Wait-Quiet | Out-Null; Start-Sleep -Milliseconds 800
         $popped = @(Handle-Popups 'saving log properties' @(1))
         $maxKb = (Get-WinEvent -ListLog Application).MaximumSizeInBytes / 1KB
         Check ($maxKb -eq 30720 -and -not $popped.Count) 'Log Properties OK saves a new maximum size' "$maxKb KB (wanted 30720); $($popped -join ' | ')"
+        $mode = (Get-WinEvent -ListLog Application).LogMode
+        Check ("$mode" -eq 'AutoBackup') 'Log Properties OK saves what to do when the log is full' "$mode (wanted AutoBackup)"
+        # A log that can be turned off.
+        $opLog = 'Microsoft-Windows-AppReadiness/Admin'
+        $was = (Get-WinEvent -ListLog $opLog).IsEnabled
+        Select-Tree 'Microsoft/Windows/AppReadiness/Admin' | Out-Null; Wait-Quiet | Out-Null
+        Invoke-Menu 'Log Properties'
+        $d2 = Find-Dialog 'Log Properties' 15
+        if ($d2) {
+            Press-Button $d2 110 | Out-Null; Press-Button $d2 1 | Out-Null
+            Wait-Quiet | Out-Null; Start-Sleep -Milliseconds 800
+            $popped = @(Handle-Popups 'turning a log off' @(1))
+        }
+        $now = (Get-WinEvent -ListLog $opLog).IsEnabled
+        Check ($d2 -and $now -eq (-not $was) -and -not $popped.Count) 'Log Properties turns a log on or off' "$opLog $was -> $now; $($popped -join ' | ')"
     }
 }
 $backup = Join-Path $files 'before-clear.evtx'

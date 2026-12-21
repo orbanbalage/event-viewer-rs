@@ -706,6 +706,8 @@ impl Handler for LogPropsDlg {
             ),
         );
         set_checked(dlg, L_ENABLED, p.enabled);
+        // Windows does not let the classic logs be turned off.
+        enable(dlg, L_ENABLED, !p.classic);
         set_text(dlg, L_MAX, &(p.max_size / 1024).to_string());
         let r = match p.retention {
             Retention::Overwrite => L_OVERWRITE,
