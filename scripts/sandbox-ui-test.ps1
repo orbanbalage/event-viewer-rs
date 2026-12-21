@@ -5,6 +5,7 @@
   Uses sandbox-mcp's `sbx` command line (https://github.com/shanselman/sandbox-mcp): boots a throwaway Windows
   Sandbox, copies the release build and the test scripts in, runs the walk there (it moves the sandbox's mouse,
   not yours), copies the report and screenshots out to -OutDir, and destroys the sandbox.
+  If another sandbox is running, it waits for that one to finish and leaves it alone.
 
   Needs Windows 11 Pro/Enterprise 24H2 or later with Windows Sandbox turned on, and sbx (`sbx doctor` checks the
   rest). Set -Sbx or $env:SBX to sbx.cmd if it is not on PATH or in %USERPROFILE%\tools\sandbox-mcp.
@@ -21,6 +22,8 @@ param(
     # Extra arguments for ui-walk.ps1, e.g. '-Strict' or '-MaxTreeItems 50'.
     [string]$WalkArgs = '',
     [int]$TimeoutMinutes = 60,
+    # Windows runs one sandbox at a time. If one is already in use (by another project, say), wait this long for it.
+    [int]$WaitMinutes = 120,
     [switch]$NoBuild,
     # Leave the sandbox running afterwards (stop it with `sbx stop`).
     [switch]$Keep,
@@ -45,6 +48,29 @@ function Sbx {
     return ($out | Out-String)
 }
 
+# What is using Windows Sandbox now, or an empty string when it is free.
+function Sandbox-InUse {
+    $st = $null
+    try { $st = & $Sbx --json status 2>$null | Out-String | ConvertFrom-Json } catch { }
+    if (-not $st) { return 'unknown (sbx status failed)' }
+    if ($st.running) { return "sandbox $($st.id)" }
+    if (@($st.otherSandboxes).Count) { return 'a sandbox started by another program' }
+    if (Get-Command wsb -ErrorAction SilentlyContinue) {
+        $list = (& wsb list 2>$null | Out-String).Trim()
+        if ($list) { return "sandbox $list" }
+    }
+    return ''
+}
+
+function Wait-SandboxFree([datetime]$Until) {
+    $told = $false
+    while ($use = Sandbox-InUse) {
+        if ((Get-Date) -gt $Until) { throw "Windows Sandbox is still in use: $use" }
+        if (-not $told) { Write-Host "Windows Sandbox is in use ($use). Waiting until it is free..."; $told = $true }
+        Start-Sleep -Seconds 20
+    }
+}
+
 if (-not $NoBuild) {
     Write-Host 'Building the release exe...'
     Push-Location $root
@@ -62,12 +88,20 @@ Copy-Item (Join-Path $root 'scripts\ui-walk\Win32.cs') (Join-Path $stage 'script
 $guest = 'C:\apps\event-viewer-rs'
 $guestOut = 'C:\sbx\out\ui-walk'
 $code = 2
+$mine = $null   # the id of the sandbox this script started; only that one is ever stopped
 try {
     if (-not $Reuse) {
         Write-Host 'Booting a fresh Windows Sandbox...'
         # firewall: no outbound traffic is needed, and Smart App Control is off so the unsigned build can run.
-        Sbx start --network firewall --memory 4096 | Out-Null
-        if ($LASTEXITCODE) { throw 'sbx start failed' }
+        $until = (Get-Date).AddMinutes($WaitMinutes)
+        while (-not $mine) {
+            Wait-SandboxFree $until
+            $said = Sbx start --network firewall --memory 4096
+            if (-not $LASTEXITCODE) {
+                $mine = [regex]::Match($said, 'started ([0-9a-f-]{36})').Groups[1].Value
+                if (-not $mine) { throw 'sbx start did not name its sandbox' }
+            } elseif (-not (Sandbox-InUse)) { throw 'sbx start failed' }   # otherwise somebody else got it first
+        }
     }
     # A copy left running by an earlier walk would lock the exe.
     if ($Reuse) { Sbx exec 'Get-Process event-viewer-rs -ErrorAction SilentlyContinue | Stop-Process -Force' | Out-Null }
@@ -93,7 +127,11 @@ try {
         Write-Warning 'Could not find the results of the walk.'
     }
 } finally {
-    if (-not $Keep) { Sbx stop | Out-Null }
+    if ($mine -and -not $Keep) {
+        $now = $null
+        try { $now = (& $Sbx --json status 2>$null | Out-String | ConvertFrom-Json).id } catch { }
+        if ($now -eq $mine) { Sbx stop | Out-Null }
+    }
     Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 }
 exit $code
