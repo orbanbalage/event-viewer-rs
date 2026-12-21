@@ -1727,6 +1727,7 @@ Invoke-Menu 'Show Analytic and Debug Logs'; Start-Sleep -Seconds 2; Wait-Quiet 3
 $n1 = (Main-State).treeCount
 Check ((Menu-Item 'Show Analytic and Debug Logs').checked) 'Show Analytic and Debug Logs is ticked after choosing it'
 Check ($n1 -gt $n0) 'Show Analytic and Debug Logs lists more logs' "$n0 -> $n1 tree nodes"
+Check ((Status) -notmatch 'Listing logs') 'The status bar stops saying "Listing logs" once they are listed' (Status)
 $an = Tree-Items | Where-Object { $_.text -match '/(Analytic|Debug)$' } | Select-Object -First 3
 foreach ($it in $an) {
     Click-TreeItem $it.h; Start-Sleep -Milliseconds 800

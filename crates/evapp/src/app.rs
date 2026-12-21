@@ -187,6 +187,8 @@ struct App {
     /// Last Find text and direction.
     find: RefCell<(String, bool)>,
     searching: Cell<bool>,
+    /// "Listing logs…" is in the status bar until the tree arrives.
+    listing: Cell<bool>,
     props_open: Cell<bool>,
     scale: i32,
     /// Pane sizes as fractions of the window: tree width, and list height within the right side.
@@ -582,6 +584,7 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
             details_requested: Cell::new(None),
             find: RefCell::new((String::new(), true)),
             searching: Cell::new(false),
+            listing: Cell::new(false),
             props_open: Cell::new(false),
             scale,
             tree_frac: Cell::new(0.22),
@@ -1123,8 +1126,14 @@ fn handle_notices(a: &App) {
             Notice::Tree(Ok(tree)) => {
                 *a.tree_data.borrow_mut() = Some(tree);
                 populate_tree(a);
+                if a.listing.replace(false) {
+                    set_status(a, 2, &log_name(a));
+                }
             }
-            Notice::Tree(Err(e)) => set_status(a, 2, &format!("Could not list logs: {e}")),
+            Notice::Tree(Err(e)) => {
+                a.listing.set(false);
+                set_status(a, 2, &format!("Could not list logs: {e}"));
+            }
             Notice::Opened {
                 generation,
                 backend,
@@ -2299,6 +2308,7 @@ fn on_command(id: u16) {
             a.settings.borrow().save();
             a.engine.set_backends(backends(a.use_classic.get(), all));
             a.engine.enumerate();
+            a.listing.set(true);
             set_status(a, 2, "Listing logs…");
             update_menu_checks(a);
         }
