@@ -1360,13 +1360,25 @@ $ids = @((0..([math]::Min($count, 20) - 1)) | ForEach-Object { [W]::ItemText($sc
 Check ($count -ge 1 -and ($ids -join ',') -eq '102') 'Filter by event ID 102 shows only event 102' "rows $count, ids $($ids -join ','), status: $(Status)"
 Shot 'filtered' | Out-Null
 Walk-Menus 'filter on' $skip
+# Access keys: Alt+E goes to the Event IDs box, Alt+C ticks Critical.
+Invoke-Menu 'Filter Current Log...'; $d = Find-Dialog 'Filter Current Log'
+if ($d) {
+    Press-Button $d 140 | Out-Null; Start-Sleep -Milliseconds 200
+    [W]::Key(0x45, $false, $false, $true); Start-Sleep -Milliseconds 200; [W]::Type('77'); Start-Sleep -Milliseconds 200
+    [W]::Key(0x43, $false, $false, $true); Start-Sleep -Milliseconds 200
+    $ids = [W]::GetText([W]::GetDlgItem($d, 121)); $critical = [W]::Checked([W]::GetDlgItem($d, 110))
+    Check ($ids -eq '77' -and $critical -eq 1) 'Alt+letter reaches the fields of Filter Current Log' "Event IDs '$ids', Critical $critical"
+    Close-Window $d
+}
 
 Select-Tree 'Windows Logs/Application' | Out-Null; Wait-Rows | Out-Null
 Invoke-Menu 'Filter Current Log...'; $d = Find-Dialog 'Filter Current Log'
 if ($d) {
+    # Start from empty fields: the filter of the step before may still be on.
+    Press-Button $d 140 | Out-Null; Start-Sleep -Milliseconds 200
     # Level check boxes: Error only.
     foreach ($id in 110..114) { if ([W]::Checked([W]::GetDlgItem($d, $id)) -eq 1) { Click-Window ([W]::GetDlgItem($d, $id)) } }
-    $err = (110..114 | Where-Object { [W]::GetText([W]::GetDlgItem($d, $_)) -match 'Error' } | Select-Object -First 1)
+    $err = (110..114 | Where-Object { (Strip-Mnemonic ([W]::GetText([W]::GetDlgItem($d, $_)))) -match 'Error' } | Select-Object -First 1)
     Click-Window ([W]::GetDlgItem($d, $err)); Start-Sleep -Milliseconds 200
     Press-Button $d 1 | Out-Null
     Wait-Until { (Status) -match 'Filtered' -and -not (Busy) } 30 | Out-Null
@@ -1404,7 +1416,7 @@ if ($fd) {
     Wait-Quiet | Out-Null; Start-Sleep -Seconds 2
     $typed = Join-Path $files 'typed-name.csv'
     $rows = if (Test-Path $typed) { @(Import-Csv $typed).Count } else { -1 }
-    Check ($rows -eq [W]::ListCount($script:list) -and -not (Test-Path "$typed.evtx")) "Typing 'name.csv' in Save As saves a CSV, whatever the chosen type" "$rows rows; $((Get-ChildItem $files -Filter 'typed-name*').Name -join ', ')"
+    Check ($rows -gt 0 -and $rows -eq [W]::ListCount($script:list) -and -not (Test-Path "$typed.evtx")) "Typing 'name.csv' in Save As saves a CSV, whatever the chosen type" "$rows rows; $((Get-ChildItem $files -Filter 'typed-name*').Name -join ', ')"
 }
 # A name without an extension: the added one may lead to a file that is already there.
 $old = Join-Path $files 'no-extension.evtx'; Set-Content $old 'old'
