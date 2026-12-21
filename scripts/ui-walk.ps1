@@ -1170,11 +1170,12 @@ for ($i = 0; $i -lt $ctxItems.Count; $i++) {
 }
 
 # Selection stays put when the list reloads (F5).
+Select-Row 2
 $selText = Row ([W]::ListSelected($script:list))
 Try-Command 'F5 with a row selected' { [W]::Front($script:main); [W]::Key(0x74, $false, $false, $false) } | Out-Null
-Wait-Rows | Out-Null
+Wait-Until { [W]::ListSelected($script:list) -ge 0 } 5 | Out-Null
 $sel = [W]::ListSelected($script:list)
-if ($sel -lt 0) { Finding polish 'F5 (Refresh) drops the selected row' } else { Pass "after F5 row $sel is selected" }
+Check ($sel -ge 0 -and (Row $sel) -eq $selText) 'F5 (Refresh) keeps the selected event' "row $sel; was '$selText'"
 
 # Keyboard in the list: Down, End, Home, Page Down move the selection and the detail pane follows.
 Click-Window $script:list
@@ -1693,6 +1694,11 @@ $script:currentArea = 'new events'
 try {
 Enter-Section
 Select-Tree 'Windows Logs/Application' | Out-Null; Wait-Quiet | Out-Null
+# Two events to select from (the log may just have been cleared), and one of them selected.
+foreach ($id in 106, 107) { & eventcreate.exe /l Application /t warning /so EvUiWalk /id $id /d 'ui-walk event to select' 2>&1 | Out-Null }
+[W]::Front($script:main); [W]::Key(0x74, $false, $false, $false)
+Wait-Until { (Row 1) -match '106' } 15 | Out-Null
+Select-Row 1; $selText = Row 1
 $before = [W]::ListCount($script:list)
 & eventcreate.exe /l Application /t information /so EvUiWalk /id 105 /d 'ui-walk new event' 2>&1 | Out-Null
 Wait-Until { (Status) -match 'new event' } 15 | Out-Null
@@ -1700,6 +1706,9 @@ Check ((Status) -match 'new event') 'The status bar reports a new event' (Status
 [W]::Front($script:main); [W]::Key(0x74, $false, $false, $false)
 Wait-Until { [W]::ListCount($script:list) -gt $before } 15 | Out-Null
 Check ([W]::ListCount($script:list) -gt $before -and (Row 0) -match '105') 'F5 shows the new event at the top' (Row 0)
+Wait-Until { [W]::ListSelected($script:list) -ge 0 } 5 | Out-Null
+$sel = [W]::ListSelected($script:list)
+Check ($sel -gt 1 -and (Row $sel) -eq $selText -and [W]::GetText($script:detail) -match 'event to select|106') 'F5 keeps the selected event when new ones arrive above it' "row 1 -> $sel; '$selText'"
 # Empty-state polish: a log with no events.
 $empty = Tree-Items | Where-Object { $_.path -match 'Windows Logs/Setup$' } | Select-Object -First 1
 

@@ -57,6 +57,8 @@ const SMOKE_TIMER: usize = 1;
 /// Checks every few seconds whether the open log has new events.
 const NEW_EVENTS_TIMER: usize = 2;
 const NEW_EVENTS_INTERVAL_MS: u32 = 5_000;
+/// How many new events F5 looks through to find the selected one again.
+const RESELECT_NEW_EVENTS: u64 = 2_000;
 /// Process start, for `--timing`.
 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 static TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -145,6 +147,17 @@ enum UiEvent {
     AdminChannels(Vec<String>),
 }
 
+/// Which event was selected before a refresh. Refreshing puts new events in front, so its position moves by as many
+/// as there are; the newest event known before shows how many.
+struct Reselect {
+    position: u64,
+    event: EventKey,
+    newest: EventKey,
+}
+
+/// An event's log and record ID.
+type EventKey = (String, u64);
+
 /// UI state. Accessed through shared borrows only, so window procedures may re-enter safely
 /// (common controls send notifications synchronously from inside our own `SendMessage` calls).
 struct App {
@@ -165,6 +178,8 @@ struct App {
     backend_name: Cell<&'static str>,
     /// Selected event, by position.
     selected: Cell<Option<u64>>,
+    /// After F5: the event to select again once its row is back.
+    reselect: RefCell<Option<Reselect>>,
     use_classic: Cell<bool>,
     settings: RefCell<Settings>,
     /// Columns as inserted in the list (subitem i shows `columns[i]`).
@@ -569,6 +584,7 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
             generation: Cell::new(0),
             backend_name: Cell::new(""),
             selected: Cell::new(None),
+            reselect: RefCell::new(None),
             use_classic: Cell::new(false),
             columns: RefCell::new(Vec::new()),
             settings: RefCell::new(settings),
@@ -898,6 +914,7 @@ fn open_log(a: &App, log: LogId) {
     let generation = a.engine.open(log.clone());
     a.generation.set(generation);
     a.selected.set(None);
+    *a.reselect.borrow_mut() = None;
     *a.details.borrow_mut() = None;
     a.details_requested.set(None);
     a.searching.set(false);
@@ -947,12 +964,43 @@ fn open_target(a: &App, target: Target) {
     }
 }
 
-/// Reopens the current log (F5), keeping the filter and sort.
+fn event_key(a: &App, pos: u64) -> Option<EventKey> {
+    a.engine.with_row(pos, |r| (r.channel.clone(), r.record_id))
+}
+
+/// Selects the event that was selected before F5, as soon as its row is known.
+fn try_reselect(a: &App) {
+    let moved = match a.reselect.borrow().as_ref() {
+        Some(r) => (0..a.engine.count().0.min(RESELECT_NEW_EVENTS))
+            .map_while(|p| event_key(a, p).map(|k| (p, k)))
+            .find(|(_, k)| *k == r.newest)
+            .map(|(new_events, _)| (r.position + new_events, r.event.clone())),
+        None => return,
+    };
+    // Not there yet; the next page or count brings us back here.
+    let Some((pos, event)) = moved else { return };
+    let Some(key) = event_key(a, pos) else { return };
+    let row = (key == event).then(|| a.engine.row_of(pos)).flatten();
+    *a.reselect.borrow_mut() = None;
+    if let Some(row) = row {
+        select_row(a, row);
+    }
+}
+
+/// Reopens the current log (F5), keeping the filter, the sort and the selected event.
 fn reopen(a: &App) {
     let target = a.current_target.borrow().clone();
     let spec = a.spec.borrow().clone();
+    let reselect = a.selected.get().and_then(|position| {
+        Some(Reselect {
+            position,
+            event: event_key(a, position)?,
+            newest: event_key(a, 0)?,
+        })
+    });
     if let Some(t) = target {
         open_target(a, t);
+        *a.reselect.borrow_mut() = reselect;
         if spec != ViewSpec::default() {
             set_spec(a, spec);
         }
@@ -1163,6 +1211,7 @@ fn handle_notices(a: &App) {
                 if first == 0 {
                     report_first_rows(&log_name(a));
                 }
+                try_reselect(a);
                 if first == 0
                     && SMOKE_TEST.load(std::sync::atomic::Ordering::SeqCst)
                     && !ROWS_SHOWN.swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -1190,6 +1239,7 @@ fn handle_notices(a: &App) {
             Notice::CountChanged { generation, .. } if generation == current => {
                 set_item_count(a, a.engine.rows(), true);
                 update_count(a);
+                try_reselect(a);
                 if SMOKE_TEST.load(std::sync::atomic::Ordering::SeqCst)
                     && a.engine.rows() > 0
                     && !ROWS_SHOWN.swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -1293,6 +1343,7 @@ fn handle_notices(a: &App) {
                     );
                 } else {
                     set_status(a, 2, &log_name(a));
+                    try_reselect(a);
                     // Keep the same event selected, at its new row.
                     match a.selected.get().and_then(|p| a.engine.row_of(p)) {
                         Some(row) => select_row(a, row),
@@ -2172,6 +2223,7 @@ unsafe fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
                     let before = nm.uOldState & LVIS_SELECTED.0 != 0;
                     if now && !before && nm.iItem >= 0 {
                         a.selected.set(a.engine.position(nm.iItem as u64));
+                        *a.reselect.borrow_mut() = None; // the user has picked one meanwhile
                         show_selected(a);
                     }
                     return Some(LRESULT(0));
