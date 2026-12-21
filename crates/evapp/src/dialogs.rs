@@ -539,7 +539,7 @@ impl Handler for ColumnsDlg {
 /// Add/Remove Columns. Returns the new visible columns in display order.
 pub fn columns(owner: HWND, current: &[Column]) -> Option<Vec<Column>> {
     let rows = Column::ALL.len().div_ceil(2) as i16;
-    let mut t = Template::new("Add/Remove Columns", 220, 30 + rows * 13);
+    let mut t = Template::new("Add/Remove Columns", 220, 33 + rows * 13);
     for (i, c) in Column::ALL.iter().enumerate() {
         let x = if i % 2 == 0 { 7 } else { 110 };
         let y = 7 + (i / 2) as i16 * 13;
