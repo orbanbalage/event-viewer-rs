@@ -284,6 +284,20 @@ function Click-Window($h, [switch]$Right, [switch]$Double) {
     if ($Double) { Start-Sleep -Milliseconds 40; [W]::Click($c[0], $c[1], $false) }
 }
 
+# In "Label:<tab>value" text, every value has to start at the same place.
+function Check-ValueColumn($edit, $what) {
+    $text = [W]::GetText($edit); $xs = @{}; $at = 0
+    foreach ($line in $text -split "`n") {
+        if ($line -match '^([^\t:]+:)\t+\S') {
+            $pos = [W]::SendMessage($edit, 0xD6, [IntPtr]($at + $Matches[0].Length - 1), [IntPtr]::Zero).ToInt64()   # EM_POSFROMCHAR
+            $xs[$Matches[1]] = $pos -band 0xFFFF
+        }
+        $at += $line.Length + 1
+    }
+    $columns = @($xs.Values | Sort-Object -Unique)
+    Check ($xs.Count -ge 5 -and $columns.Count -eq 1) "${what}: the values line up in one column" (($xs.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)" }) -join ', ')
+}
+
 function Press-Button($dlg, [int]$id) {
     $b = [W]::GetDlgItem($dlg, $id)
     if ($b -eq [IntPtr]::Zero) { return $false }
@@ -1443,6 +1457,7 @@ if ($d) {
     Wait-Until { [W]::GetText($edit) -match 'Log Name:' } 10 | Out-Null
     $general = [W]::GetText($edit)
     Check ($general -match 'Log Name:' -and $general -match 'Event ID:') 'Event Properties: General shows the event' (($general -split "`n")[0])
+    Check-ValueColumn $edit 'Event Properties'
     Press-Button $d 101 | Out-Null; Start-Sleep -Milliseconds 800
     $friendly = [W]::GetText($edit)
     Check ($friendly -ne $general -and $friendly.Length -gt 0) 'Event Properties: Friendly View shows something else'
@@ -1499,7 +1514,8 @@ foreach ($mode in 'Detail pane: General', 'Detail pane: Friendly View', 'Detail 
 }
 Check (($texts.Values | Sort-Object -Unique).Count -eq 3) 'The three detail pane modes show different text'
 Check ($texts['Detail pane: XML View'] -match '<Event ') 'Detail pane: XML View shows XML'
-Invoke-Menu 'Detail pane: General'
+Invoke-Menu 'Detail pane: General'; Start-Sleep -Milliseconds 500
+Check-ValueColumn $script:detail 'Detail pane'
 
 # Add/Remove Columns: all on, then defaults.
 Invoke-Menu 'Add/Remove Columns...'
@@ -1650,6 +1666,7 @@ $d = Find-Dialog 'Log Properties' 15
 if ($d) {
     Check ([W]::GetText([W]::GetDlgItem($d, 100)) -eq 'Application') 'Log Properties shows the log name' ([W]::GetText([W]::GetDlgItem($d, 100)))
     Check ([W]::GetText([W]::GetDlgItem($d, 102)) -match 'Events:\s*\d') 'Log Properties shows the event count' (([W]::GetText([W]::GetDlgItem($d, 102))) -replace "`r?`n", ' / ')
+    Check-ValueColumn ([W]::GetDlgItem($d, 102)) 'Log Properties'
     $max = [W]::GetDlgItem($d, 111)
     [W]::SetText($max, 'abc'); Press-Button $d 1 | Out-Null; Start-Sleep -Milliseconds 500
     $popped = Handle-Popups 'log size abc' @(1) $null 0 $d

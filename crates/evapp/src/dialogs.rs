@@ -598,6 +598,7 @@ impl PropertiesDlg {
 
 impl Handler for PropertiesDlg {
     fn init(&mut self, dlg: HWND) {
+        set_label_column(item(dlg, P_TEXT));
         set_checked(dlg, P_GENERAL + self.mode as u16, true);
         self.show(dlg);
     }
@@ -712,6 +713,7 @@ impl Handler for LogPropsDlg {
         let p = &self.props;
         set_text(dlg, L_NAME, &p.name);
         set_text(dlg, L_PATH, &p.file_path);
+        set_label_column(item(dlg, L_INFO));
         let time = |t: Option<u64>| t.map(local_date_time).unwrap_or_else(|| "-".into());
         set_text(
             dlg,
@@ -783,7 +785,7 @@ pub fn log_properties(owner: HWND, props: LogProperties) -> Option<LogPropsResul
         .item("EDIT", "", L_NAME, EDIT_READONLY, 60, 7, 253, 13)
         .label("Log path:", 7, 25, 50, 10)
         .item("EDIT", "", L_PATH, EDIT_READONLY, 60, 23, 253, 13)
-        .item("STATIC", "", L_INFO, LABEL, 7, 42, 306, 60)
+        .item("EDIT", "", L_INFO, TEXT, 7, 42, 306, 60)
         .item(
             "BUTTON",
             "&Enable logging",

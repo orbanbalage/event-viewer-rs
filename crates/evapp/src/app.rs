@@ -616,6 +616,7 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
         with_app(|a| {
             rebuild_columns(a);
             update_menu_checks(a);
+            dialog::set_label_column(a.detail);
         });
         SetTimer(Some(hwnd), NEW_EVENTS_TIMER, NEW_EVENTS_INTERVAL_MS, None);
         layout(hwnd);
@@ -1101,15 +1102,15 @@ fn general_text(a: &App, row: &RowData, f: Option<&evcore::Formatted>) -> String
     format!(
         "{message}\r\n\r\n\
          Log Name:\t{log}\r\n\
-         Source:\t\t{}\r\n\
-         Logged:\t\t{}\r\n\
-         Event ID:\t\t{}\r\n\
+         Source:\t{}\r\n\
+         Logged:\t{}\r\n\
+         Event ID:\t{}\r\n\
          Task Category:\t{task}\r\n\
-         Level:\t\t{}\r\n\
+         Level:\t{}\r\n\
          Keywords:\t{keywords}\r\n\
-         User:\t\t{}\r\n\
+         User:\t{}\r\n\
          Computer:\t{}\r\n\
-         OpCode:\t\t{opcode}\r\n\
+         OpCode:\t{opcode}\r\n\
          Process ID:\t{}\r\n\
          Thread ID:\t{}\r\n\
          Record ID:\t{}",

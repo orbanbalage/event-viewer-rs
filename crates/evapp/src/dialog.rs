@@ -32,6 +32,8 @@ pub const MULTILINE: u32 = WS_TABSTOP.0
     | ES_AUTOVSCROLL as u32
     | ES_AUTOHSCROLL as u32
     | ES_WANTRETURN as u32;
+/// Plain text that can be selected and copied, without a box around it.
+pub const TEXT: u32 = (ES_MULTILINE | ES_READONLY) as u32;
 pub const COMBO_LIST: u32 = WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32;
 pub const COMBO_EDIT: u32 =
     WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWN as u32 | CBS_AUTOHSCROLL as u32;
@@ -267,6 +269,13 @@ pub fn set_text(dlg: HWND, id: u16, text: &str) {
     unsafe {
         let _ = SetDlgItemTextW(dlg, id as i32, PCWSTR(t.as_ptr()));
     }
+}
+
+/// Puts the text after a tab in a multi-line edit box at one column, wide enough for our longest label.
+pub fn set_label_column(edit: HWND) {
+    const EM_SETTABSTOPS: u32 = 0x00CB;
+    let stop: u32 = 64; // dialog units
+    send(edit, EM_SETTABSTOPS, 1, std::ptr::from_ref(&stop) as isize);
 }
 
 /// Grey hint text shown in an empty edit or combo box until the user types (like `<All Users>`).
