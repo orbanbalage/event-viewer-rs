@@ -1727,6 +1727,7 @@ fn create_or_edit_view(a: &App, edit: Option<usize>) {
         paths: current_paths(a),
         sources: a.engine.sources(),
         view: Some(view_fields),
+        names: names_lookup(),
     };
     let Some(out) = dialogs::filter(a.hwnd, input) else {
         return;
@@ -1737,7 +1738,7 @@ fn create_or_edit_view(a: &App, edit: Option<usize>) {
     let query = match out.result {
         FilterResult::Query(q) if q.trim_start().starts_with('<') => q,
         FilterResult::Query(q) => query_list(&logs, &q, None),
-        FilterResult::Fields(f) => f.query_list(&logs, &|_| None),
+        FilterResult::Fields(f) => f.query_list(&logs, &a.engine.names(&f)),
     };
     save_view(
         a,
@@ -1895,6 +1896,11 @@ fn copy_selected(a: &App, as_xml: bool) {
     }
 }
 
+/// The SIDs and task numbers for the names typed in the filter boxes, from the open log and Windows.
+fn names_lookup() -> std::rc::Rc<dyn Fn(&evcore::Filter) -> evcore::filter::Names> {
+    std::rc::Rc::new(|f| with_app(|a| a.engine.names(f)).unwrap_or_default())
+}
+
 fn filter_current_log(a: &App) {
     if a.current.borrow().is_none() {
         return;
@@ -1910,6 +1916,7 @@ fn filter_current_log(a: &App) {
         paths: current_paths(a),
         sources: a.engine.sources(),
         view: None,
+        names: names_lookup(),
     };
     let Some(out) = dialogs::filter(a.hwnd, input) else {
         return;

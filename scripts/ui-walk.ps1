@@ -1657,6 +1657,40 @@ Start-Sleep -Milliseconds 600
 $popped = @($script:fileDialogSaid) + @(Handle-Popups 'import a file that is not a view' @(1))
 Check (@($popped | Where-Object { $_ -match 'message' }).Count) 'Importing a file that is not a view says so' ($popped -join ' | ')
 
+# A view made with a user name and a task category name keeps both conditions in its query.
+$ev = Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='EvUiWalk']]]" -MaxEvents 1 -ErrorAction SilentlyContinue
+if ($ev -and $ev.UserId) {
+    $sid = $ev.UserId.Value; $who = $ev.UserId.Translate([Security.Principal.NTAccount]).Value
+    Select-Tree 'Windows Logs/Application' | Out-Null; Wait-Rows | Out-Null; Wait-Quiet | Out-Null
+    Invoke-Menu 'Create Custom View...'; $d = Find-Dialog 'Custom View'
+    if ($d) {
+        Press-Button $d 140 | Out-Null; Start-Sleep -Milliseconds 200
+        [W]::SetText([W]::GetDlgItem($d, 150), 'UI Walk Names')
+        [W]::SetText([W]::GetDlgItem($d, 152), 'Application')
+        [W]::SetText([W]::GetDlgItem($d, 122), 'No Such Category')
+        Press-Button $d 1 | Out-Null; Start-Sleep -Milliseconds 500
+        $popped = Handle-Popups 'custom view with an unknown task category' @(1) $null 0 $d
+        Check (@($popped | Where-Object { $_ -match 'No Such Category' }).Count -and [W]::IsWindow($d)) 'Create Custom View refuses a task category name it cannot find' ($popped -join ' | ')
+        [W]::SetText([W]::GetDlgItem($d, 122), 'None')
+        [W]::SetText([W]::GetDlgItem($d, 124), $who)
+        Press-Button $d 1 | Out-Null
+    }
+    Wait-Until { @(Tree-Items | Where-Object { $_.text -eq 'UI Walk Names' }).Count -gt 0 } 10 | Out-Null
+    Select-Tree 'Custom Views/UI Walk Names' | Out-Null; Wait-Rows 20 | Out-Null; Wait-Quiet | Out-Null
+    $sources = @((0..([math]::Min([W]::ListCount($script:list), 20) - 1)) | ForEach-Object { [W]::ItemText($script:list, $_, 2) } | Sort-Object -Unique)
+    Check ($sources -contains 'EvUiWalk') 'A custom view by user and task category name shows their events' "sources: $($sources -join ',')"
+    Invoke-Menu 'Edit Custom View...'; $d = Find-Dialog 'Custom View'
+    if ($d) {
+        if ([W]::Checked([W]::GetDlgItem($d, 130)) -ne 1) { Press-Button $d 130 | Out-Null; Start-Sleep -Milliseconds 300 }
+        $xml = [W]::GetText([W]::GetDlgItem($d, 131))
+        Check ($xml -match [regex]::Escape("@UserID='$sid'") -and $xml -match 'and Task=0\)') 'The custom view query keeps the user (as a SID) and the task category (as a number)' $xml.Substring(0, [math]::Min(300, $xml.Length))
+        Close-Window $d
+    }
+    Invoke-Menu 'Delete Custom View'; Start-Sleep -Milliseconds 500
+    $box = Popups | Where-Object { (Kind $_) -eq 'message' } | Select-Object -First 1
+    if ($box) { Answer $box @(6) }
+}
+
 # Saved log.
 } catch { Section-Failed $_ }
 $script:currentArea = 'saved log'

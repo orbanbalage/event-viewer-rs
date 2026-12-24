@@ -3,7 +3,7 @@
 
 use crate::dialog::*;
 use crate::timefmt::{from_local_systemtime, local_date_time, to_local_systemtime};
-use evcore::filter::{LOGGED_CHOICES, Logged, STANDARD_KEYWORDS, split_list};
+use evcore::filter::{LOGGED_CHOICES, Logged, Names, STANDARD_KEYWORDS, split_list};
 use evcore::model::FILTER_LEVELS;
 use evcore::modern::{LogProperties, Retention};
 use evcore::{Column, Filter};
@@ -75,6 +75,8 @@ pub struct FilterInput {
     pub sources: Vec<String>,
     /// For Create/Edit Custom View: name, description and logs (comma-separated).
     pub view: Option<(String, String, String)>,
+    /// The SIDs and task numbers for the names typed in the boxes, for the XML.
+    pub names: Rc<dyn Fn(&Filter) -> Names>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -268,7 +270,8 @@ impl Handler for FilterDlg {
             F_MANUAL if code == BN_CLICKED as u16 => {
                 if checked(dlg, F_MANUAL) && get_text(dlg, F_XML).trim().is_empty() {
                     let f = self.read(dlg);
-                    set_text(dlg, F_XML, &f.query_list(&self.paths(dlg), &|_| None));
+                    let names = (self.input.names)(&f);
+                    set_text(dlg, F_XML, &f.query_list(&self.paths(dlg), &names));
                 }
                 self.enable_fields(dlg);
             }
@@ -314,6 +317,21 @@ impl Handler for FilterDlg {
                     let f = self.read(dlg);
                     if let Err(e) = f.validate() {
                         message(dlg, &e, "Filter", MB_OK | MB_ICONWARNING);
+                        return None;
+                    }
+                    // A custom view is a query, so it needs a SID or task number for every name typed.
+                    let missing = match &view {
+                        Some(_) => f.unresolved(&(self.input.names)(&f)),
+                        None => Vec::new(),
+                    };
+                    if !missing.is_empty() {
+                        let text = format!(
+                            "The open log has no task category or user named {}, and Windows doesn't know \
+                             such a user.\n\nType the task category number or the user's SID instead, or \
+                             open a log that has them first.",
+                            missing.join(", ")
+                        );
+                        message(dlg, &text, "Custom View", MB_OK | MB_ICONWARNING);
                         return None;
                     }
                     FilterResult::Fields(f)

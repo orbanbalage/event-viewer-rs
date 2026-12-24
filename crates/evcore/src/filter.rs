@@ -139,6 +139,26 @@ pub fn split_list(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// What a query needs for the names typed in the boxes: the SID of each account name, and the (provider, task
+/// number) pairs each task category name stands for. Keys are lowercase.
+#[derive(Clone, Debug, Default)]
+pub struct Names {
+    pub users: HashMap<String, String>,
+    pub tasks: HashMap<String, Vec<(String, u16)>>,
+}
+
+impl Names {
+    fn sid(&self, name: &str) -> Option<&str> {
+        self.users.get(&name.to_lowercase()).map(String::as_str)
+    }
+
+    fn tasks(&self, name: &str) -> &[(String, u16)] {
+        self.tasks
+            .get(&name.to_lowercase())
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Names that a filter matches against but the index doesn't store: task category and account names.
 /// The engine fills these in (from the formatter) before evaluating a filter that uses them.
 #[derive(Clone, Debug, Default)]
@@ -177,6 +197,20 @@ impl Filter {
 
     pub fn needs_user_names(&self) -> bool {
         self.users.iter().any(|u| !is_sid(u))
+    }
+
+    /// The account and task category names that `names` can't turn into a SID or task numbers. A query keeps
+    /// them as conditions no event meets, which is what the in-memory filter does with them too.
+    pub fn unresolved(&self, names: &Names) -> Vec<String> {
+        let users = self
+            .users
+            .iter()
+            .filter(|u| !is_sid(u) && names.sid(u).is_none());
+        let tasks = self
+            .tasks
+            .iter()
+            .filter(|t| t.parse::<u16>().is_err() && names.tasks(t).is_empty());
+        users.chain(tasks).cloned().collect()
     }
 
     /// Prepares the filter for fast evaluation against one index. `now` is the current FILETIME.
@@ -262,8 +296,8 @@ impl Filter {
     }
 
     /// The XPath that selects the events this filter keeps (exclusions are in `suppress_xpath`).
-    /// `sid_of` turns an account name into a SID string; names it can't resolve are left out.
-    pub fn select_xpath(&self, sid_of: &dyn Fn(&str) -> Option<String>) -> String {
+    /// `names` gives the SIDs and task numbers of the names typed in the boxes (see `unresolved`).
+    pub fn select_xpath(&self, names: &Names) -> String {
         let mut parts: Vec<String> = Vec::new();
         if !self.sources.is_empty() {
             let names: Vec<String> = self
@@ -298,12 +332,28 @@ impl Filter {
         {
             parts.push(format!("({})", id_terms(&ids.include)));
         }
-        let tasks: Vec<String> = self
-            .tasks
-            .iter()
-            .filter_map(|t| t.parse::<u16>().ok())
-            .map(|t| format!("Task={t}"))
-            .collect();
+        let mut tasks: Vec<String> = Vec::new();
+        for t in &self.tasks {
+            let terms = match t.parse::<u16>() {
+                Ok(n) => vec![format!("Task={n}")],
+                // A task number belongs to its provider, so a name stands for provider and number together.
+                Err(_) => names
+                    .tasks(t)
+                    .iter()
+                    .map(|(p, n)| format!("(Provider[@Name='{}'] and Task={n})", xpath_str(p)))
+                    .collect(),
+            };
+            for term in if terms.is_empty() {
+                // No task is numbered above 65535.
+                vec!["Task=65536".to_string()]
+            } else {
+                terms
+            } {
+                if !tasks.contains(&term) {
+                    tasks.push(term);
+                }
+            }
+        }
         if !tasks.is_empty() {
             parts.push(format!("({})", tasks.join(" or ")));
         }
@@ -345,14 +395,9 @@ impl Filter {
         let sids: Vec<String> = self
             .users
             .iter()
-            .filter_map(|u| {
-                if is_sid(u) {
-                    Some(u.clone())
-                } else {
-                    sid_of(u)
-                }
-            })
-            .map(|s| format!("@UserID='{}'", xpath_str(&s)))
+            // An account Windows doesn't know keeps its name, which matches no SID.
+            .map(|u| names.sid(u).unwrap_or(u.as_str()))
+            .map(|s| format!("@UserID='{}'", xpath_str(s)))
             .collect();
         if !sids.is_empty() {
             parts.push(format!("Security[{}]", sids.join(" or ")));
@@ -371,10 +416,10 @@ impl Filter {
     }
 
     /// The whole query as `<QueryList>` XML for the given logs (channel names or `file://` paths).
-    pub fn query_list(&self, paths: &[String], sid_of: &dyn Fn(&str) -> Option<String>) -> String {
+    pub fn query_list(&self, paths: &[String], names: &Names) -> String {
         query_list(
             paths,
-            &self.select_xpath(sid_of),
+            &self.select_xpath(names),
             self.suppress_xpath().as_deref(),
         )
     }
@@ -472,7 +517,7 @@ impl Filter {
         }
         f.event_ids = ids.join(",");
         // The proof that nothing was missed: the boxes give the same query back.
-        (squeeze(&f.query_list(paths, &|_| None)) == squeeze(xml)).then_some(f)
+        (squeeze(&f.query_list(paths, &Names::default())) == squeeze(xml)).then_some(f)
     }
 
     fn read_term(&mut self, part: &str, ids: &mut Vec<String>) -> Option<()> {
@@ -671,6 +716,29 @@ mod tests {
     use crate::fake::fake_row;
 
     #[test]
+    fn names_become_sids_and_task_numbers() {
+        let f = Filter {
+            users: vec!["NT AUTHORITY\\SYSTEM".into(), "nobody".into()],
+            tasks: vec!["Logon".into(), "3".into(), "Unknown".into()],
+            ..Default::default()
+        };
+        let names = Names {
+            users: HashMap::from([("nt authority\\system".into(), "S-1-5-18".into())]),
+            tasks: HashMap::from([(
+                "logon".into(),
+                vec![("Microsoft-Windows-Security-Auditing".into(), 12544)],
+            )]),
+        };
+        assert_eq!(
+            f.select_xpath(&names),
+            "*[System[((Provider[@Name='Microsoft-Windows-Security-Auditing'] and Task=12544) or Task=3 or \
+             Task=65536) and Security[@UserID='S-1-5-18' or @UserID='nobody']]]"
+        );
+        assert_eq!(f.unresolved(&names), vec!["nobody", "Unknown"]);
+        assert!(Filter::default().unresolved(&Names::default()).is_empty());
+    }
+
+    #[test]
     fn filters_come_back_from_their_query() {
         let paths = ["Application".to_string(), "A & B/Admin".to_string()];
         let t = utc_to_filetime(2026, 12, 21, 10, 30, 5);
@@ -696,7 +764,7 @@ mod tests {
             ..Default::default()
         };
         for f in [full, day, excluded, Filter::default()] {
-            let xml = f.query_list(&paths, &|_| None);
+            let xml = f.query_list(&paths, &Names::default());
             assert_eq!(
                 Filter::from_query_list(&xml, &paths).as_ref(),
                 Some(&f),
@@ -746,16 +814,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            f.select_xpath(&|_| None),
+            f.select_xpath(&Names::default()),
             "*[System[Provider[@Name='Service Control Manager'] and (Level=1 or Level=2) and \
              (EventID=4624 or (EventID >= 1000 and EventID <= 1002)) and \
              TimeCreated[timediff(@SystemTime) <= 86400000]]]"
         );
         assert_eq!(f.suppress_xpath().unwrap(), "*[System[(EventID=4634)]]");
-        let q = f.query_list(&["System".into()], &|_| None);
+        let q = f.query_list(&["System".into()], &Names::default());
         assert!(q.contains("<Select Path=\"System\">*[System[Provider[@Name='Service Control Manager'] and (Level=1 or Level=2) and (EventID=4624 or (EventID &gt;= 1000"));
         assert!(q.contains("<Suppress Path=\"System\">"));
-        assert_eq!(Filter::default().select_xpath(&|_| None), "*");
+        assert_eq!(Filter::default().select_xpath(&Names::default()), "*");
     }
 
     #[test]
@@ -764,7 +832,10 @@ mod tests {
             levels: vec![Level::Information],
             ..Default::default()
         };
-        assert_eq!(f.select_xpath(&|_| None), "*[System[(Level=4 or Level=0)]]");
+        assert_eq!(
+            f.select_xpath(&Names::default()),
+            "*[System[(Level=4 or Level=0)]]"
+        );
     }
 
     #[test]
