@@ -64,3 +64,18 @@ cargo test --workspace
 
 The engine tests use a fake backend and run anywhere. `crates/evcore/tests/windows_backends.rs` reads the real
 System and Application logs and runs on Windows only.
+
+### UI tests
+
+```
+.\scripts\sandbox-ui-test.ps1
+```
+
+This builds the app, boots a throwaway Windows Sandbox and runs `scripts/ui-walk.ps1` in it, so your own mouse and
+desktop stay free. The walk opens every menu, dialog, tab and context menu, clicks every enabled control, and checks
+what happened. It also looks for clipped text, overlapping controls, missing or duplicate access keys, menu items that
+are never enabled, and controls that stay hidden. The report and screenshots land in `target\ui-walk`.
+
+It needs Windows 11 Pro or Enterprise with Windows Sandbox turned on, and
+[sandbox-mcp](https://github.com/shanselman/sandbox-mcp) in `%USERPROFILE%\tools\sandbox-mcp` (or pass `-Sbx`).
+To rerun a few sections, use `-WalkArgs "-Only 'scenarios|tree'"`.

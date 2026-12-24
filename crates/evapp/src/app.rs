@@ -57,6 +57,8 @@ const SMOKE_TIMER: usize = 1;
 /// Checks every few seconds whether the open log has new events.
 const NEW_EVENTS_TIMER: usize = 2;
 const NEW_EVENTS_INTERVAL_MS: u32 = 5_000;
+/// How many new events F5 looks through to find the selected one again.
+const RESELECT_NEW_EVENTS: u64 = 2_000;
 /// Process start, for `--timing`.
 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 static TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -145,6 +147,17 @@ enum UiEvent {
     AdminChannels(Vec<String>),
 }
 
+/// Which event was selected before a refresh. Refreshing puts new events in front, so its position moves by as many
+/// as there are; the newest event known before shows how many.
+struct Reselect {
+    position: u64,
+    event: EventKey,
+    newest: EventKey,
+}
+
+/// An event's log and record ID.
+type EventKey = (String, u64);
+
 /// UI state. Accessed through shared borrows only, so window procedures may re-enter safely
 /// (common controls send notifications synchronously from inside our own `SendMessage` calls).
 struct App {
@@ -165,6 +178,8 @@ struct App {
     backend_name: Cell<&'static str>,
     /// Selected event, by position.
     selected: Cell<Option<u64>>,
+    /// After F5: the event to select again once its row is back.
+    reselect: RefCell<Option<Reselect>>,
     use_classic: Cell<bool>,
     settings: RefCell<Settings>,
     /// Columns as inserted in the list (subitem i shows `columns[i]`).
@@ -187,6 +202,8 @@ struct App {
     /// Last Find text and direction.
     find: RefCell<(String, bool)>,
     searching: Cell<bool>,
+    /// "Listing logs…" is in the status bar until the tree arrives.
+    listing: Cell<bool>,
     props_open: Cell<bool>,
     scale: i32,
     /// Pane sizes as fractions of the window: tree width, and list height within the right side.
@@ -409,8 +426,8 @@ unsafe fn build_menu() -> HMENU {
         sep(action);
         item(action, IDM_CREATE_VIEW, w!("Create Custom &View..."));
         item(action, IDM_EDIT_VIEW, w!("E&dit Custom View..."));
-        item(action, IDM_DELETE_VIEW, w!("Delete Custom View"));
-        item(action, IDM_EXPORT_VIEW, w!("Export Custom View..."));
+        item(action, IDM_DELETE_VIEW, w!("Delete C&ustom View"));
+        item(action, IDM_EXPORT_VIEW, w!("Export Cu&stom View..."));
         sep(action);
         item(action, IDM_CLEAR_LOG, w!("Clear L&og..."));
         item(action, IDM_LOG_PROPERTIES, w!("Log &Properties"));
@@ -567,6 +584,7 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
             generation: Cell::new(0),
             backend_name: Cell::new(""),
             selected: Cell::new(None),
+            reselect: RefCell::new(None),
             use_classic: Cell::new(false),
             columns: RefCell::new(Vec::new()),
             settings: RefCell::new(settings),
@@ -582,6 +600,7 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
             details_requested: Cell::new(None),
             find: RefCell::new((String::new(), true)),
             searching: Cell::new(false),
+            listing: Cell::new(false),
             props_open: Cell::new(false),
             scale,
             tree_frac: Cell::new(0.22),
@@ -597,6 +616,7 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
         with_app(|a| {
             rebuild_columns(a);
             update_menu_checks(a);
+            dialog::set_label_column(a.detail);
         });
         SetTimer(Some(hwnd), NEW_EVENTS_TIMER, NEW_EVENTS_INTERVAL_MS, None);
         layout(hwnd);
@@ -785,6 +805,9 @@ fn update_sort_arrows(a: &App) {
 }
 
 fn on_column_click(a: &App, subitem: i32) {
+    if a.current.borrow().is_none() {
+        return;
+    }
     let Some(column) = a.columns.borrow().get(subitem as usize).copied() else {
         return;
     };
@@ -893,18 +916,33 @@ fn redraw_positions(a: &App, first: u64, last: u64) {
 
 fn open_log(a: &App, log: LogId) {
     let generation = a.engine.open(log.clone());
+    show_nothing(a, generation);
+    set_status(a, 2, &format!("Opening {log}…"));
+    *a.current.borrow_mut() = Some(log);
+}
+
+/// Closes the open log, for a tree item that is only a folder.
+fn close_log(a: &App) {
+    a.pending_admin.set(false);
+    *a.current_target.borrow_mut() = None;
+    show_nothing(a, a.engine.close());
+    *a.current.borrow_mut() = None;
+    set_status(a, 2, "Select a log to see its events.");
+}
+
+/// Empties the list, the detail pane and the status bar for a new engine generation.
+fn show_nothing(a: &App, generation: u64) {
     a.generation.set(generation);
     a.selected.set(None);
+    *a.reselect.borrow_mut() = None;
     *a.details.borrow_mut() = None;
     a.details_requested.set(None);
     a.searching.set(false);
     a.spec.borrow_mut().filter = ViewFilter::None;
-    *a.current.borrow_mut() = Some(log.clone());
     set_item_count(a, 0, false);
     set_detail(a, "");
     set_status(a, 0, "");
     set_status(a, 1, "");
-    set_status(a, 2, &format!("Opening {log}…"));
 }
 
 fn open_target(a: &App, target: Target) {
@@ -944,12 +982,47 @@ fn open_target(a: &App, target: Target) {
     }
 }
 
-/// Reopens the current log (F5), keeping the filter and sort.
+fn event_key(a: &App, pos: u64) -> Option<EventKey> {
+    a.engine.with_row(pos, |r| (r.channel.clone(), r.record_id))
+}
+
+/// Selects the event that was selected before F5, as soon as its row is known.
+fn try_reselect(a: &App) {
+    let moved = match a.reselect.borrow().as_ref() {
+        Some(r) => (0..a.engine.count().0.min(RESELECT_NEW_EVENTS))
+            .map_while(|p| event_key(a, p).map(|k| (p, k)))
+            .find(|(_, k)| *k == r.newest)
+            .map(|(new_events, _)| (r.position + new_events, r.event.clone())),
+        None => return,
+    };
+    // Not there yet; the next page or count brings us back here.
+    let Some((pos, event)) = moved else { return };
+    let Some(key) = event_key(a, pos) else { return };
+    let row = (key == event).then(|| a.engine.row_of(pos)).flatten();
+    // The first page can arrive before `Opened`, while the list still has no rows to select.
+    if row.is_some_and(|r| r >= send(a.list, LVM_GETITEMCOUNT, 0, 0) as u64) {
+        return;
+    }
+    *a.reselect.borrow_mut() = None;
+    if let Some(row) = row {
+        select_row(a, row);
+    }
+}
+
+/// Reopens the current log (F5), keeping the filter, the sort and the selected event.
 fn reopen(a: &App) {
     let target = a.current_target.borrow().clone();
     let spec = a.spec.borrow().clone();
+    let reselect = a.selected.get().and_then(|position| {
+        Some(Reselect {
+            position,
+            event: event_key(a, position)?,
+            newest: event_key(a, 0)?,
+        })
+    });
     if let Some(t) = target {
         open_target(a, t);
+        *a.reselect.borrow_mut() = reselect;
         if spec != ViewSpec::default() {
             set_spec(a, spec);
         }
@@ -1033,15 +1106,15 @@ fn general_text(a: &App, row: &RowData, f: Option<&evcore::Formatted>) -> String
     format!(
         "{message}\r\n\r\n\
          Log Name:\t{log}\r\n\
-         Source:\t\t{}\r\n\
-         Logged:\t\t{}\r\n\
-         Event ID:\t\t{}\r\n\
+         Source:\t{}\r\n\
+         Logged:\t{}\r\n\
+         Event ID:\t{}\r\n\
          Task Category:\t{task}\r\n\
-         Level:\t\t{}\r\n\
+         Level:\t{}\r\n\
          Keywords:\t{keywords}\r\n\
-         User:\t\t{}\r\n\
+         User:\t{}\r\n\
          Computer:\t{}\r\n\
-         OpCode:\t\t{opcode}\r\n\
+         OpCode:\t{opcode}\r\n\
          Process ID:\t{}\r\n\
          Thread ID:\t{}\r\n\
          Record ID:\t{}",
@@ -1123,8 +1196,14 @@ fn handle_notices(a: &App) {
             Notice::Tree(Ok(tree)) => {
                 *a.tree_data.borrow_mut() = Some(tree);
                 populate_tree(a);
+                if a.listing.replace(false) {
+                    set_status(a, 2, &log_name(a));
+                }
             }
-            Notice::Tree(Err(e)) => set_status(a, 2, &format!("Could not list logs: {e}")),
+            Notice::Tree(Err(e)) => {
+                a.listing.set(false);
+                set_status(a, 2, &format!("Could not list logs: {e}"));
+            }
             Notice::Opened {
                 generation,
                 backend,
@@ -1135,6 +1214,7 @@ fn handle_notices(a: &App) {
                 set_status(a, 2, &log_name(a));
                 set_item_count(a, a.engine.rows(), false);
                 update_count(a);
+                try_reselect(a);
             }
             Notice::OpenFailed { generation, error } if generation == current => {
                 set_status(a, 2, &error.message);
@@ -1154,6 +1234,7 @@ fn handle_notices(a: &App) {
                 if first == 0 {
                     report_first_rows(&log_name(a));
                 }
+                try_reselect(a);
                 if first == 0
                     && SMOKE_TEST.load(std::sync::atomic::Ordering::SeqCst)
                     && !ROWS_SHOWN.swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -1181,6 +1262,7 @@ fn handle_notices(a: &App) {
             Notice::CountChanged { generation, .. } if generation == current => {
                 set_item_count(a, a.engine.rows(), true);
                 update_count(a);
+                try_reselect(a);
                 if SMOKE_TEST.load(std::sync::atomic::Ordering::SeqCst)
                     && a.engine.rows() > 0
                     && !ROWS_SHOWN.swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -1284,6 +1366,7 @@ fn handle_notices(a: &App) {
                     );
                 } else {
                     set_status(a, 2, &log_name(a));
+                    try_reselect(a);
                     // Keep the same event selected, at its new row.
                     match a.selected.get().and_then(|p| a.engine.row_of(p)) {
                         Some(row) => select_row(a, row),
@@ -1625,7 +1708,11 @@ fn create_or_edit_view(a: &App, edit: Option<usize>) {
             .map(|v| (v.path.clone(), v.view.clone()))
     });
     let (filter, manual) = match (&existing, a.spec.borrow().filter.clone()) {
-        (Some((_, v)), _) => (evcore::Filter::default(), Some(v.query.clone())),
+        // Back in the boxes if they can show the whole query, otherwise as XML.
+        (Some((_, v)), _) => match evcore::Filter::from_query_list(&v.query, &v.paths()) {
+            Some(f) => (f, None),
+            None => (evcore::Filter::default(), Some(v.query.clone())),
+        },
         (None, ViewFilter::Fields(f)) => (f, None),
         (None, ViewFilter::Query(q)) => (evcore::Filter::default(), Some(q)),
         (None, ViewFilter::None) => (evcore::Filter::default(), None),
@@ -1640,6 +1727,7 @@ fn create_or_edit_view(a: &App, edit: Option<usize>) {
         paths: current_paths(a),
         sources: a.engine.sources(),
         view: Some(view_fields),
+        names: names_lookup(),
     };
     let Some(out) = dialogs::filter(a.hwnd, input) else {
         return;
@@ -1650,7 +1738,7 @@ fn create_or_edit_view(a: &App, edit: Option<usize>) {
     let query = match out.result {
         FilterResult::Query(q) if q.trim_start().starts_with('<') => q,
         FilterResult::Query(q) => query_list(&logs, &q, None),
-        FilterResult::Fields(f) => f.query_list(&logs, &|_| None),
+        FilterResult::Fields(f) => f.query_list(&logs, &a.engine.names(&f)),
     };
     save_view(
         a,
@@ -1700,7 +1788,12 @@ fn file_dialog(
         lpstrFile: PWSTR(buf.as_mut_ptr()),
         nMaxFile: buf.len() as u32,
         lpstrTitle: PCWSTR(title.as_ptr()),
-        lpstrDefExt: PCWSTR(ext.as_ptr()),
+        // Without a default extension the dialog leaves the typed name alone.
+        lpstrDefExt: if default_ext.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(ext.as_ptr())
+        },
         Flags: flags,
         ..Default::default()
     };
@@ -1761,6 +1854,15 @@ fn move_selection(a: &App, delta: i32) {
     select_row(a, next);
 }
 
+/// Whether the list has an event above (-1) or below (+1) the selected one.
+fn can_move_selection(a: &App, delta: i32) -> bool {
+    a.selected
+        .get()
+        .and_then(|p| a.engine.row_of(p))
+        .and_then(|row| row.checked_add_signed(delta as i64))
+        .is_some_and(|row| row < a.engine.rows())
+}
+
 fn show_properties(a: &App) {
     if a.selected.get().is_none() || a.props_open.get() {
         return;
@@ -1771,6 +1873,7 @@ fn show_properties(a: &App) {
         step: Box::new(|d| {
             with_app(|a| move_selection(a, d));
         }),
+        can_step: Box::new(|d| with_app(|a| can_move_selection(a, d)).unwrap_or(false)),
         copy: Box::new(|xml| {
             with_app(|a| copy_selected(a, xml));
         }),
@@ -1793,6 +1896,11 @@ fn copy_selected(a: &App, as_xml: bool) {
     }
 }
 
+/// The SIDs and task numbers for the names typed in the filter boxes, from the open log and Windows.
+fn names_lookup() -> std::rc::Rc<dyn Fn(&evcore::Filter) -> evcore::filter::Names> {
+    std::rc::Rc::new(|f| with_app(|a| a.engine.names(f)).unwrap_or_default())
+}
+
 fn filter_current_log(a: &App) {
     if a.current.borrow().is_none() {
         return;
@@ -1808,6 +1916,7 @@ fn filter_current_log(a: &App) {
         paths: current_paths(a),
         sources: a.engine.sources(),
         view: None,
+        names: names_lookup(),
     };
     let Some(out) = dialogs::filter(a.hwnd, input) else {
         return;
@@ -1850,6 +1959,23 @@ fn find(a: &App, ask: bool) {
     a.engine.find(&text, from, down);
 }
 
+/// The file and format to save as: a known extension in the typed name decides, otherwise the chosen type
+/// (1-based) does, and its extension is added.
+fn export_target(typed: &str, index: u32) -> (String, ExportFormat) {
+    const TYPES: [(&str, ExportFormat); 4] = [
+        (".evtx", ExportFormat::Evtx),
+        (".xml", ExportFormat::Xml),
+        (".txt", ExportFormat::Txt),
+        (".csv", ExportFormat::Csv),
+    ];
+    let lower = typed.to_ascii_lowercase();
+    if let Some((_, format)) = TYPES.iter().find(|(ext, _)| lower.ends_with(ext)) {
+        return (typed.to_string(), *format);
+    }
+    let (ext, format) = TYPES[(index.max(1) as usize - 1).min(TYPES.len() - 1)];
+    (format!("{typed}{ext}"), format)
+}
+
 fn save_events(a: &App, filtered: bool) {
     if a.current.borrow().is_none() {
         return;
@@ -1859,29 +1985,35 @@ fn save_events(a: &App, filtered: bool) {
         .chars()
         .map(|c| if "\\/:*?\"<>|".contains(c) { '-' } else { c })
         .collect::<String>();
-    let Some((mut path, index)) = file_dialog(
-        a.hwnd,
-        true,
-        if filtered {
-            "Save Filtered Events As"
-        } else {
-            "Save All Events As"
-        },
-        "Event Files (*.evtx)|*.evtx|XML (*.xml)|*.xml|Text (Tab delimited) (*.txt)|*.txt|CSV (Comma delimited) (*.csv)|*.csv",
-        "evtx",
-        &name,
-    ) else {
-        return;
+    let (path, format) = loop {
+        let Some((typed, index)) = file_dialog(
+            a.hwnd,
+            true,
+            if filtered {
+                "Save Filtered Events As"
+            } else {
+                "Save All Events As"
+            },
+            "Event Files (*.evtx)|*.evtx|XML (*.xml)|*.xml|Text (Tab delimited) (*.txt)|*.txt|CSV (Comma delimited) (*.csv)|*.csv",
+            "",
+            &name,
+        ) else {
+            return;
+        };
+        let (path, format) = export_target(&typed, index);
+        // The dialog asks before replacing the name as typed; the added extension can lead to another file.
+        if path == typed
+            || !std::path::Path::new(&path).exists()
+            || dialog::message(
+                a.hwnd,
+                &format!("{path} already exists.\nDo you want to replace it?"),
+                "Save Events",
+                MB_YESNO | MB_ICONWARNING,
+            ) == IDYES
+        {
+            break (path, format);
+        }
     };
-    let (format, ext) = match index {
-        2 => (ExportFormat::Xml, ".xml"),
-        3 => (ExportFormat::Txt, ".txt"),
-        4 => (ExportFormat::Csv, ".csv"),
-        _ => (ExportFormat::Evtx, ".evtx"),
-    };
-    if !path.to_ascii_lowercase().ends_with(ext) {
-        path.push_str(ext);
-    }
     set_status(a, 2, "Saving…");
     a.engine.export(path, format, filtered);
 }
@@ -2056,6 +2188,7 @@ fn update_menu_state(a: &App) {
             );
         }
     };
+    set(IDM_REFRESH, open);
     set(IDM_SAVE_ALL, open);
     set(IDM_SAVE_FILTERED, filtered);
     set(IDM_FILTER, open);
@@ -2131,6 +2264,7 @@ unsafe fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
                     let before = nm.uOldState & LVIS_SELECTED.0 != 0;
                     if now && !before && nm.iItem >= 0 {
                         a.selected.set(a.engine.position(nm.iItem as u64));
+                        *a.reselect.borrow_mut() = None; // the user has picked one meanwhile
                         show_selected(a);
                     }
                     return Some(LRESULT(0));
@@ -2154,6 +2288,11 @@ unsafe fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
         } else if hdr.hwndFrom == a.tree && hdr.code == TVN_SELCHANGEDW {
             let nm = &*(lparam.0 as *const NMTREEVIEWW);
             let index = nm.itemNew.lParam.0;
+            // Only when the user picks a folder; rebuilding the tree moves the selection too.
+            let by_user = nm.action == TVC_BYMOUSE || nm.action == TVC_BYKEYBOARD;
+            if index == 0 && by_user && a.current_target.borrow().is_some() {
+                close_log(a);
+            }
             if index > 0 {
                 let target = a.targets.borrow().get(index as usize - 1).cloned();
                 // Compare in its own statement so the borrow ends before open_target borrows mutably.
@@ -2299,6 +2438,7 @@ fn on_command(id: u16) {
             a.settings.borrow().save();
             a.engine.set_backends(backends(a.use_classic.get(), all));
             a.engine.enumerate();
+            a.listing.set(true);
             set_status(a, 2, "Listing logs…");
             update_menu_checks(a);
         }

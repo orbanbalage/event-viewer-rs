@@ -10,7 +10,7 @@
 
 use crate::backend::{Backend, Error, OpenLog};
 use crate::eventxml;
-use crate::filter::{Filter, Labels};
+use crate::filter::{Filter, Labels, Names};
 use crate::index::{Entry, Index};
 use crate::model::{Column, Formatted, LogId, LogNode, RowData};
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
@@ -491,6 +491,15 @@ impl Engine {
     /// Starts opening a log and returns its generation. Everything about the previous log is dropped, including
     /// any filter; the sort order is kept.
     pub fn open(&self, log: LogId) -> u64 {
+        self.reset(Some(log))
+    }
+
+    /// Closes the open log and returns the new generation: no rows, and nothing more is read.
+    pub fn close(&self) -> u64 {
+        self.reset(None)
+    }
+
+    fn reset(&self, open: Option<LogId>) -> u64 {
         let mut s = self.inner.lock();
         s.generation += 1;
         s.log = None;
@@ -513,7 +522,9 @@ impl Engine {
         s.view_pending = false;
         s.view_seq += 1;
         s.labels.clear();
-        s.push(Priority::Open, JobKind::Open(log));
+        if let Some(log) = open {
+            s.push(Priority::Open, JobKind::Open(log));
+        }
         let generation = s.generation;
         drop(s);
         self.inner.find_seq.fetch_add(1, Ordering::SeqCst);
@@ -755,6 +766,39 @@ impl Engine {
         self.inner.export_seq.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// The SIDs and task numbers for the names typed in `f`, for a query such as a custom view's. Task category
+    /// names come from the open log: this formats one event for each task it hasn't named yet. Account names
+    /// the log doesn't use are asked of Windows.
+    pub fn names(&self, f: &Filter) -> Names {
+        let mut columns = Vec::new();
+        if f.needs_task_names() {
+            columns.push(Column::TaskCategory);
+        }
+        if f.needs_user_names() {
+            columns.push(Column::User);
+        }
+        let (log, ix) = {
+            let s = self.inner.lock();
+            (s.log.clone(), s.index.clone())
+        };
+        if let (Some(log), Some(ix)) = (log, ix) {
+            resolve_labels(&self.inner, &log, &ix, &columns, &|| false);
+        }
+        #[allow(unused_mut)]
+        let mut names = names_in(&self.inner.lock(), f);
+        #[cfg(windows)]
+        for u in &f.users {
+            let key = u.to_lowercase();
+            if !crate::filter::is_sid(u)
+                && !names.users.contains_key(&key)
+                && let Some(sid) = crate::account::sid_of(u)
+            {
+                names.users.insert(key, sid);
+            }
+        }
+        names
+    }
+
     /// The `<QueryList>` that selects what the list shows (for the filter's XML view, saving, and custom views).
     /// `None` if the open log can't be expressed as one (nothing open).
     pub fn current_query(&self) -> Option<String> {
@@ -782,18 +826,35 @@ fn query_for(s: &State, filtered: bool) -> Option<String> {
         ViewFilter::None => crate::filter::query_list(&[path], "*", None),
         ViewFilter::Query(q) if q.trim_start().starts_with('<') => q,
         ViewFilter::Query(q) => crate::filter::query_list(&[path], &q, None),
-        ViewFilter::Fields(f) => {
-            let sid_of = |name: &str| -> Option<String> {
-                s.labels.iter().find_map(|(k, v)| match k {
-                    LabelKey::User(id) if v.eq_ignore_ascii_case(name) => {
-                        s.index.as_ref().map(|ix| read(ix).str(*id).to_string())
-                    }
-                    _ => None,
-                })
-            };
-            f.query_list(&[path], &sid_of)
-        }
+        ViewFilter::Fields(f) => f.query_list(&[path], &names_in(s, &f)),
     })
+}
+
+/// The SIDs and task numbers for the names typed in `f`, from the names the open log was seen to use.
+fn names_in(s: &State, f: &Filter) -> Names {
+    let mut out = Names::default();
+    let Some(ix) = s.index.as_ref() else {
+        return out;
+    };
+    let ix = read(ix);
+    for (k, v) in &s.labels {
+        match *k {
+            LabelKey::User(id) if f.users.iter().any(|u| u.eq_ignore_ascii_case(v)) => {
+                out.users.insert(v.to_lowercase(), ix.str(id).to_string());
+            }
+            LabelKey::Task(p, t) if f.tasks.iter().any(|n| n.eq_ignore_ascii_case(v)) => {
+                out.tasks
+                    .entry(v.to_lowercase())
+                    .or_default()
+                    .push((ix.str(p).to_string(), t));
+            }
+            _ => {}
+        }
+    }
+    for v in out.tasks.values_mut() {
+        v.sort();
+    }
+    out
 }
 
 /// Recomputes the view after a spec change or when the index completes. Takes the lock guard and releases it.

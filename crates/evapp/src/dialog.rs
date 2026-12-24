@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Controls::NMHDR;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
 
@@ -32,6 +32,8 @@ pub const MULTILINE: u32 = WS_TABSTOP.0
     | ES_AUTOVSCROLL as u32
     | ES_AUTOHSCROLL as u32
     | ES_WANTRETURN as u32;
+/// Plain text that can be selected and copied, without a box around it.
+pub const TEXT: u32 = (ES_MULTILINE | ES_READONLY) as u32;
 pub const COMBO_LIST: u32 = WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32;
 pub const COMBO_EDIT: u32 =
     WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWN as u32 | CBS_AUTOHSCROLL as u32;
@@ -269,6 +271,13 @@ pub fn set_text(dlg: HWND, id: u16, text: &str) {
     }
 }
 
+/// Puts the text after a tab in a multi-line edit box at one column, wide enough for our longest label.
+pub fn set_label_column(edit: HWND) {
+    const EM_SETTABSTOPS: u32 = 0x00CB;
+    let stop: u32 = 64; // dialog units
+    send(edit, EM_SETTABSTOPS, 1, std::ptr::from_ref(&stop) as isize);
+}
+
 /// Grey hint text shown in an empty edit or combo box until the user types (like `<All Users>`).
 pub fn set_cue(dlg: HWND, id: u16, text: &str) {
     const EM_SETCUEBANNER: u32 = 0x1501;
@@ -305,6 +314,16 @@ pub fn enable(dlg: HWND, id: u16, on: bool) {
     unsafe {
         let _ = EnableWindow(item(dlg, id), on);
     }
+}
+
+pub fn has_focus(dlg: HWND, id: u16) -> bool {
+    // SAFETY: no arguments; the handle is only compared.
+    unsafe { GetFocus() == item(dlg, id) }
+}
+
+/// Moves the focus the way Tab does, so the default button follows.
+pub fn focus(dlg: HWND, id: u16) {
+    send(dlg, WM_NEXTDLGCTL, item(dlg, id).0 as usize, 1);
 }
 
 pub fn combo_add(dlg: HWND, id: u16, text: &str) {

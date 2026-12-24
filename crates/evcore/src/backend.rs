@@ -12,6 +12,15 @@ pub struct Error {
     pub message: String,
 }
 
+/// What Windows calls an error code, like "The parameter is incorrect."
+fn system_text(code: u32) -> Option<String> {
+    let text = std::io::Error::from_raw_os_error(code as i32).to_string();
+    let text = text.split(" (os error").next()?.trim();
+    let known =
+        !text.is_empty() && !text.starts_with("Unknown error") && !text.starts_with("OS Error");
+    known.then(|| format!("{}.", text.trim_end_matches('.')))
+}
+
 impl Error {
     pub fn new(message: impl Into<String>) -> Self {
         Error {
@@ -24,7 +33,10 @@ impl Error {
         let message = match code {
             5 => format!("{context}: access denied. This log may need administrator rights."),
             2 | 15007 => format!("{context}: the log was not found."),
-            _ => format!("{context}: Windows error {code}."),
+            _ => match system_text(code) {
+                Some(text) => format!("{context}: {text}"),
+                None => format!("{context}: Windows error {code}."),
+            },
         };
         Error {
             code: Some(code),

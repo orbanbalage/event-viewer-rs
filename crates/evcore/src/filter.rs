@@ -139,6 +139,26 @@ pub fn split_list(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// What a query needs for the names typed in the boxes: the SID of each account name, and the (provider, task
+/// number) pairs each task category name stands for. Keys are lowercase.
+#[derive(Clone, Debug, Default)]
+pub struct Names {
+    pub users: HashMap<String, String>,
+    pub tasks: HashMap<String, Vec<(String, u16)>>,
+}
+
+impl Names {
+    fn sid(&self, name: &str) -> Option<&str> {
+        self.users.get(&name.to_lowercase()).map(String::as_str)
+    }
+
+    fn tasks(&self, name: &str) -> &[(String, u16)] {
+        self.tasks
+            .get(&name.to_lowercase())
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Names that a filter matches against but the index doesn't store: task category and account names.
 /// The engine fills these in (from the formatter) before evaluating a filter that uses them.
 #[derive(Clone, Debug, Default)]
@@ -177,6 +197,20 @@ impl Filter {
 
     pub fn needs_user_names(&self) -> bool {
         self.users.iter().any(|u| !is_sid(u))
+    }
+
+    /// The account and task category names that `names` can't turn into a SID or task numbers. A query keeps
+    /// them as conditions no event meets, which is what the in-memory filter does with them too.
+    pub fn unresolved(&self, names: &Names) -> Vec<String> {
+        let users = self
+            .users
+            .iter()
+            .filter(|u| !is_sid(u) && names.sid(u).is_none());
+        let tasks = self
+            .tasks
+            .iter()
+            .filter(|t| t.parse::<u16>().is_err() && names.tasks(t).is_empty());
+        users.chain(tasks).cloned().collect()
     }
 
     /// Prepares the filter for fast evaluation against one index. `now` is the current FILETIME.
@@ -262,8 +296,8 @@ impl Filter {
     }
 
     /// The XPath that selects the events this filter keeps (exclusions are in `suppress_xpath`).
-    /// `sid_of` turns an account name into a SID string; names it can't resolve are left out.
-    pub fn select_xpath(&self, sid_of: &dyn Fn(&str) -> Option<String>) -> String {
+    /// `names` gives the SIDs and task numbers of the names typed in the boxes (see `unresolved`).
+    pub fn select_xpath(&self, names: &Names) -> String {
         let mut parts: Vec<String> = Vec::new();
         if !self.sources.is_empty() {
             let names: Vec<String> = self
@@ -298,12 +332,28 @@ impl Filter {
         {
             parts.push(format!("({})", id_terms(&ids.include)));
         }
-        let tasks: Vec<String> = self
-            .tasks
-            .iter()
-            .filter_map(|t| t.parse::<u16>().ok())
-            .map(|t| format!("Task={t}"))
-            .collect();
+        let mut tasks: Vec<String> = Vec::new();
+        for t in &self.tasks {
+            let terms = match t.parse::<u16>() {
+                Ok(n) => vec![format!("Task={n}")],
+                // A task number belongs to its provider, so a name stands for provider and number together.
+                Err(_) => names
+                    .tasks(t)
+                    .iter()
+                    .map(|(p, n)| format!("(Provider[@Name='{}'] and Task={n})", xpath_str(p)))
+                    .collect(),
+            };
+            for term in if terms.is_empty() {
+                // No task is numbered above 65535.
+                vec!["Task=65536".to_string()]
+            } else {
+                terms
+            } {
+                if !tasks.contains(&term) {
+                    tasks.push(term);
+                }
+            }
+        }
         if !tasks.is_empty() {
             parts.push(format!("({})", tasks.join(" or ")));
         }
@@ -345,14 +395,9 @@ impl Filter {
         let sids: Vec<String> = self
             .users
             .iter()
-            .filter_map(|u| {
-                if is_sid(u) {
-                    Some(u.clone())
-                } else {
-                    sid_of(u)
-                }
-            })
-            .map(|s| format!("@UserID='{}'", xpath_str(&s)))
+            // An account Windows doesn't know keeps its name, which matches no SID.
+            .map(|u| names.sid(u).unwrap_or(u.as_str()))
+            .map(|s| format!("@UserID='{}'", xpath_str(s)))
             .collect();
         if !sids.is_empty() {
             parts.push(format!("Security[{}]", sids.join(" or ")));
@@ -371,12 +416,166 @@ impl Filter {
     }
 
     /// The whole query as `<QueryList>` XML for the given logs (channel names or `file://` paths).
-    pub fn query_list(&self, paths: &[String], sid_of: &dyn Fn(&str) -> Option<String>) -> String {
+    pub fn query_list(&self, paths: &[String], names: &Names) -> String {
         query_list(
             paths,
-            &self.select_xpath(sid_of),
+            &self.select_xpath(names),
             self.suppress_xpath().as_deref(),
         )
+    }
+}
+
+/// Splits at `sep` outside brackets, parentheses and quotes.
+fn split_top<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
+    let (mut out, mut start, mut depth, mut quoted) = (Vec::new(), 0, 0i32, false);
+    for (i, c) in s.char_indices() {
+        match c {
+            '\'' => quoted = !quoted,
+            '[' | '(' if !quoted => depth += 1,
+            ']' | ')' if !quoted => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && !quoted && i >= start && s[i..].starts_with(sep) {
+            out.push(s[start..i].trim());
+            start = i + sep.len();
+        }
+    }
+    out.push(s[start..].trim());
+    out
+}
+
+/// Query XML with the whitespace that means nothing taken out, for comparing.
+fn squeeze(xml: &str) -> String {
+    let words: Vec<&str> = xml.split_whitespace().collect();
+    words.join(" ").replace("> <", "><")
+}
+
+/// The quoted value in `name='value'`. `None` if the filter boxes, which are comma separated, can't hold it.
+fn quoted(term: &str, name: &str) -> Option<String> {
+    let v = term
+        .strip_prefix(name)?
+        .strip_prefix("='")?
+        .strip_suffix('\'')?;
+    (!v.contains([',', ';', '\''])).then(|| v.to_string())
+}
+
+/// `EventID=7` or `(EventID >= 5 and EventID <= 9)` as typed in the Event IDs box.
+fn id_text(term: &str) -> Option<String> {
+    if let Some(n) = term.strip_prefix("EventID=") {
+        return n.parse::<u32>().ok().map(|n| n.to_string());
+    }
+    let (a, b) = term
+        .strip_prefix("(EventID >= ")?
+        .strip_suffix(')')?
+        .split_once(" and EventID <= ")?;
+    Some(format!(
+        "{}-{}",
+        a.parse::<u32>().ok()?,
+        b.parse::<u32>().ok()?
+    ))
+}
+
+fn system_terms(xpath: &str) -> Option<&str> {
+    xpath.strip_prefix("*[System[")?.strip_suffix("]]")
+}
+
+/// The FILETIME `iso_time` wrote.
+fn parse_iso(s: &str) -> Option<u64> {
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<u32>().ok();
+    let t = utc_to_filetime(
+        n(0..4)? as i64,
+        n(5..7)?,
+        n(8..10)?,
+        n(11..13)?,
+        n(14..16)?,
+        n(17..19)?,
+    );
+    let ms = s.get(20..).and_then(|f| f.strip_suffix('Z')).unwrap_or("0");
+    Some(t + ms.get(..3).unwrap_or("0").parse::<u64>().ok()? * 10_000)
+}
+
+impl Filter {
+    /// The filter whose `query_list` is `xml`, so a saved view opens in the same boxes it was made with.
+    /// `None` for a query the boxes can't show in full; that one has to be edited as XML.
+    pub fn from_query_list(xml: &str, paths: &[String]) -> Option<Filter> {
+        let root = crate::eventxml::parse(xml)?;
+        let query = root.child("Query")?;
+        let text = |name: &str| query.child(name).map(|n| n.text.trim().to_string());
+        let mut f = Filter::default();
+        let mut ids: Vec<String> = Vec::new();
+        let select = text("Select")?;
+        if select != "*" {
+            for part in split_top(system_terms(&select)?, " and ") {
+                f.read_term(part, &mut ids)?;
+            }
+        }
+        if let Some(s) = text("Suppress") {
+            let terms = system_terms(&s)?.strip_prefix('(')?.strip_suffix(')')?;
+            for t in split_top(terms, " or ") {
+                ids.push(format!("-{}", id_text(t)?));
+            }
+        }
+        f.event_ids = ids.join(",");
+        // The proof that nothing was missed: the boxes give the same query back.
+        (squeeze(&f.query_list(paths, &Names::default())) == squeeze(xml)).then_some(f)
+    }
+
+    fn read_term(&mut self, part: &str, ids: &mut Vec<String>) -> Option<()> {
+        let inside = |open: &str, close: char| part.strip_prefix(open)?.strip_suffix(close);
+        if let Some(names) = inside("Provider[", ']') {
+            for t in split_top(names, " or ") {
+                self.sources.push(quoted(t, "@Name")?);
+            }
+        } else if let Some(mask) = inside("band(Keywords,", ')') {
+            let mut mask: u64 = mask.parse().ok()?;
+            for (name, bit) in STANDARD_KEYWORDS {
+                if mask & bit != 0 {
+                    self.keywords.push(name.to_string());
+                    mask &= !bit;
+                }
+            }
+            if mask != 0 {
+                self.keywords.push(format!("{mask:#x}"));
+            }
+        } else if let Some(t) = inside("TimeCreated[", ']') {
+            if let Some(ms) = t.strip_prefix("timediff(@SystemTime) <= ") {
+                let hours = u32::try_from(ms.parse::<u64>().ok()? / 3_600_000).ok()?;
+                // Only the choices the Logged box offers.
+                LOGGED_CHOICES.iter().find(|(_, h)| *h == hours)?;
+                self.logged = Logged::LastHours(hours);
+            } else {
+                let (a, b) = t.split_once(" and ")?;
+                self.logged = Logged::Range {
+                    from: Some(parse_iso(&quoted(a, "@SystemTime>")?)?),
+                    to: Some(parse_iso(&quoted(b, "@SystemTime<")?)?),
+                };
+            }
+        } else if let Some(sids) = inside("Security[", ']') {
+            for t in split_top(sids, " or ") {
+                self.users.push(quoted(t, "@UserID")?);
+            }
+        } else {
+            for t in split_top(inside("(", ')')?, " or ") {
+                if let Some(n) = t.strip_prefix("Level=") {
+                    self.levels.push(match n {
+                        "1" => Level::Critical,
+                        "2" => Level::Error,
+                        "3" => Level::Warning,
+                        "4" => Level::Information,
+                        "5" => Level::Verbose,
+                        "0" => continue, // comes with Information
+                        _ => return None,
+                    });
+                } else if let Some(n) = t.strip_prefix("Task=") {
+                    self.tasks.push(n.parse::<u16>().ok()?.to_string());
+                } else if t.starts_with("Computer=") {
+                    self.computers.push(quoted(t, "Computer")?);
+                } else {
+                    ids.push(id_text(t)?);
+                }
+            }
+        }
+        Some(())
     }
 }
 
@@ -517,6 +716,83 @@ mod tests {
     use crate::fake::fake_row;
 
     #[test]
+    fn names_become_sids_and_task_numbers() {
+        let f = Filter {
+            users: vec!["NT AUTHORITY\\SYSTEM".into(), "nobody".into()],
+            tasks: vec!["Logon".into(), "3".into(), "Unknown".into()],
+            ..Default::default()
+        };
+        let names = Names {
+            users: HashMap::from([("nt authority\\system".into(), "S-1-5-18".into())]),
+            tasks: HashMap::from([(
+                "logon".into(),
+                vec![("Microsoft-Windows-Security-Auditing".into(), 12544)],
+            )]),
+        };
+        assert_eq!(
+            f.select_xpath(&names),
+            "*[System[((Provider[@Name='Microsoft-Windows-Security-Auditing'] and Task=12544) or Task=3 or \
+             Task=65536) and Security[@UserID='S-1-5-18' or @UserID='nobody']]]"
+        );
+        assert_eq!(f.unresolved(&names), vec!["nobody", "Unknown"]);
+        assert!(Filter::default().unresolved(&Names::default()).is_empty());
+    }
+
+    #[test]
+    fn filters_come_back_from_their_query() {
+        let paths = ["Application".to_string(), "A & B/Admin".to_string()];
+        let t = utc_to_filetime(2026, 12, 21, 10, 30, 5);
+        let full = Filter {
+            logged: Logged::Range {
+                from: Some(t),
+                to: Some(t + 36_000_000_000),
+            },
+            levels: vec![Level::Error, Level::Information],
+            event_ids: "1,5-99,-76,-80-82".into(),
+            sources: vec!["Service Control Manager".into(), "R&D".into()],
+            tasks: vec!["7".into()],
+            keywords: vec!["Audit Success".into(), "0x8000000000000000".into()],
+            users: vec!["S-1-5-18".into()],
+            computers: vec!["pc and or (1)".into()],
+        };
+        let day = Filter {
+            logged: Logged::LastHours(24),
+            ..Default::default()
+        };
+        let excluded = Filter {
+            event_ids: "-4".into(),
+            ..Default::default()
+        };
+        for f in [full, day, excluded, Filter::default()] {
+            let xml = f.query_list(&paths, &Names::default());
+            assert_eq!(
+                Filter::from_query_list(&xml, &paths).as_ref(),
+                Some(&f),
+                "{xml}"
+            );
+        }
+    }
+
+    #[test]
+    fn queries_the_boxes_cannot_show_stay_xml() {
+        let paths = ["Application".to_string()];
+        for q in [
+            "*[System[(Level=2)]] and *[EventData[Data='x']]",
+            "*[System[(Level=9)]]",
+            "*[System[(EventID=1) or (EventID=2)]]",
+            "*[System[TimeCreated[timediff(@SystemTime) <= 7200000]]]",
+            "*[System[TimeCreated[@SystemTime>='2026-12-21T10:30:05.000Z']]]",
+            "*[System[Provider[@Name='a,b']]]",
+            "*[System[(",
+            "",
+        ] {
+            let xml = query_list(&paths, q, None);
+            assert_eq!(Filter::from_query_list(&xml, &paths), None, "{q}");
+        }
+        assert_eq!(Filter::from_query_list("nonsense", &paths), None);
+    }
+
+    #[test]
     fn event_ids_parse_like_builtin_dialog() {
         let s = IdSpec::parse("1, 3,5-99,-76").unwrap();
         assert_eq!(s.include, [(1, 1), (3, 3), (5, 99)]);
@@ -538,16 +814,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            f.select_xpath(&|_| None),
+            f.select_xpath(&Names::default()),
             "*[System[Provider[@Name='Service Control Manager'] and (Level=1 or Level=2) and \
              (EventID=4624 or (EventID >= 1000 and EventID <= 1002)) and \
              TimeCreated[timediff(@SystemTime) <= 86400000]]]"
         );
         assert_eq!(f.suppress_xpath().unwrap(), "*[System[(EventID=4634)]]");
-        let q = f.query_list(&["System".into()], &|_| None);
+        let q = f.query_list(&["System".into()], &Names::default());
         assert!(q.contains("<Select Path=\"System\">*[System[Provider[@Name='Service Control Manager'] and (Level=1 or Level=2) and (EventID=4624 or (EventID &gt;= 1000"));
         assert!(q.contains("<Suppress Path=\"System\">"));
-        assert_eq!(Filter::default().select_xpath(&|_| None), "*");
+        assert_eq!(Filter::default().select_xpath(&Names::default()), "*");
     }
 
     #[test]
@@ -556,7 +832,10 @@ mod tests {
             levels: vec![Level::Information],
             ..Default::default()
         };
-        assert_eq!(f.select_xpath(&|_| None), "*[System[(Level=4 or Level=0)]]");
+        assert_eq!(
+            f.select_xpath(&Names::default()),
+            "*[System[(Level=4 or Level=0)]]"
+        );
     }
 
     #[test]

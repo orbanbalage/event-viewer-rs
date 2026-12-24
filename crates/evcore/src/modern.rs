@@ -895,9 +895,12 @@ pub struct LogProperties {
     pub retention: Retention,
     /// "Admin", "Operational", "Analytic" or "Debug".
     pub kind: &'static str,
+    /// A classic log (Application, System and so on), which Windows does not let anyone turn off.
+    pub classic: bool,
 }
 
 /// A channel config value, copied out of its buffer.
+#[derive(PartialEq)]
 enum ConfigValue {
     Bool(bool),
     U64(u64),
@@ -1015,6 +1018,7 @@ pub fn log_properties(channel: &str) -> Result<LogProperties> {
         accessed: info(EvtLogLastAccessTime),
         records: info(EvtLogNumberOfLogRecords),
         enabled: get_bool(EvtChannelConfigEnabled),
+        classic: get_bool(EvtChannelConfigClassicEventlog),
         max_size: get_u64(EvtChannelLoggingConfigMaxSize),
         retention,
         kind,
@@ -1042,8 +1046,10 @@ pub fn save_log_properties(
         Retention::Archive => (true, true),
         Retention::DoNotOverwrite => (true, false),
     };
-    let values = [
-        (
+    let mut values = Vec::new();
+    let changed = |id, new: ConfigValue| config_value(&cfg, id) != Some(new);
+    if changed(EvtChannelLoggingConfigMaxSize, ConfigValue::U64(max_size)) {
+        values.push((
             EvtChannelLoggingConfigMaxSize,
             EVT_VARIANT {
                 Anonymous: EVT_VARIANT_0 {
@@ -1052,11 +1058,21 @@ pub fn save_log_properties(
                 Count: 0,
                 Type: EvtVarTypeUInt64.0 as u32,
             },
-        ),
-        (EvtChannelLoggingConfigRetention, boolean(keep)),
-        (EvtChannelLoggingConfigAutoBackup, boolean(backup)),
-        (EvtChannelConfigEnabled, boolean(enabled)),
-    ];
+        ));
+    }
+    // Only what changed: classic logs refuse some settings even when the value stays the same.
+    for (id, value) in [
+        (EvtChannelLoggingConfigRetention, keep),
+        (EvtChannelLoggingConfigAutoBackup, backup),
+        (EvtChannelConfigEnabled, enabled),
+    ] {
+        if changed(id, ConfigValue::Bool(value)) {
+            values.push((id, boolean(value)));
+        }
+    }
+    if values.is_empty() {
+        return Ok(());
+    }
     for (id, value) in values {
         // SAFETY: `cfg` is a live config handle and `value` is a local EVT_VARIANT of the type the property takes,
         // holding no pointers.
