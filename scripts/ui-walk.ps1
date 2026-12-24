@@ -1677,7 +1677,9 @@ if ($ev -and $ev.UserId) {
     }
     Wait-Until { @(Tree-Items | Where-Object { $_.text -eq 'UI Walk Names' }).Count -gt 0 } 10 | Out-Null
     Select-Tree 'Custom Views/UI Walk Names' | Out-Null; Wait-Rows 20 | Out-Null; Wait-Quiet | Out-Null
-    $sources = @((0..([math]::Min([W]::ListCount($script:list), 20) - 1)) | ForEach-Object { [W]::ItemText($script:list, $_, 2) } | Sort-Object -Unique)
+    # Earlier sections may have moved the columns.
+    $col = @(0..([W]::HeaderCount($script:header) - 1) | Where-Object { [W]::HeaderText($script:header, $_) -eq 'Source' })[0]
+    $sources = @((0..([math]::Min([W]::ListCount($script:list), 20) - 1)) | ForEach-Object { [W]::ItemText($script:list, $_, $col) } | Sort-Object -Unique)
     Check ($sources -contains 'EvUiWalk') 'A custom view by user and task category name shows their events' "sources: $($sources -join ',')"
     Invoke-Menu 'Edit Custom View...'; $d = Find-Dialog 'Custom View'
     if ($d) {
