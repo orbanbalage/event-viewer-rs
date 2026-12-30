@@ -1,0 +1,88 @@
+# Builds event-viewer-rs.exe and publishes it as a GitHub release.
+#
+# To release: raise `version` in Cargo.toml (and Cargo.lock) and merge that to main. If the version has no release
+# yet, this creates the tag v<version> and the release. Pull requests that touch these files only do a dry run.
+#
+# The file name has no version in it, so this link always gets the newest release:
+# https://github.com/orbanbalage/event-viewer-rs/releases/latest/download/event-viewer-rs.exe
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml, .github/workflows/release.yml]
+  pull_request:
+    paths: [Cargo.toml, .github/workflows/release.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Read the version from Cargo.toml
+        id: version
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object name -eq 'evapp').version
+          if (-not $version) { throw 'No version found for evapp' }
+          "version=$version" | Out-File $env:GITHUB_OUTPUT -Append
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p evapp
+      - name: Smoke test the app (launch, show rows, close)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath target\release\event-viewer-rs.exe -ArgumentList '--smoke-test' -PassThru -Wait
+          Write-Host "exit code: $($p.ExitCode)"
+          $log = Join-Path $env:TEMP 'event-viewer-rs-crash.log'
+          if (Test-Path $log) { Get-Content $log; exit 1 }
+          exit $p.ExitCode
+      - uses: actions/upload-artifact@v7
+        with:
+          name: event-viewer-rs
+          path: target/release/event-viewer-rs.exe
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: event-viewer-rs
+      - name: Create the release (dry run on pull requests)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.build.outputs.version }}
+          DRY_RUN: ${{ github.event_name == 'pull_request' }}
+        run: |
+          ls -l event-viewer-rs.exe
+          sha256sum event-viewer-rs.exe
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG is already released. Raise the version in Cargo.toml to publish a new one." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$DRY_RUN" = true ]; then
+            echo "Dry run: merging this publishes $TAG." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          cat > notes.md <<'EOF'
+          Download **event-viewer-rs.exe** below and run it. There is no installer and nothing else to install. It needs 64-bit Windows 10 or later.
+
+          The file is not code-signed, so Windows may show "Windows protected your PC" the first time. Choose **More info**, then **Run anyway**.
+          EOF
+          gh release create "$TAG" event-viewer-rs.exe --target "$GITHUB_SHA" --title "event-viewer-rs $TAG" --notes-file notes.md --generate-notes
