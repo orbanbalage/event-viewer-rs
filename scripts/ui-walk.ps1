@@ -1593,6 +1593,21 @@ Wait-Rows 20 | Out-Null; Wait-Quiet | Out-Null
 $ids = @((0..([math]::Min([W]::ListCount($script:list), 20) - 1)) | ForEach-Object { [W]::ItemText($script:list, $_, 3) } | Sort-Object -Unique)
 Check ($ids.Count -ge 1 -and -not ($ids | Where-Object { $_ -notin '101', '102', '103', '104' })) 'The custom view shows only its events' "ids: $($ids -join ',')"
 Shot 'custom-view' | Out-Null
+# An XML filter narrows the open view, and Clear Filter brings the view's events back.
+$viewRows = [W]::ListCount($script:list)
+Invoke-Menu 'Filter Current Log...'
+$d = Find-Dialog 'Filter Current Log'
+if ($d) {
+    Press-Button $d 130 | Out-Null; Start-Sleep -Milliseconds 300   # Edit query manually
+    [W]::SetText([W]::GetDlgItem($d, 131), '*[System[(EventID=102)]]')
+    Press-Button $d 1 | Out-Null
+}
+Handle-Popups 'XML filter on a custom view' @(1) | Out-Null
+Wait-Until { (Status) -match 'Filtered' } 10 | Out-Null; Wait-Quiet | Out-Null
+$ids = @((0..([math]::Min([W]::ListCount($script:list), 20) - 1)) | ForEach-Object { [W]::ItemText($script:list, $_, 3) } | Sort-Object -Unique)
+Check (($ids -join ',') -eq '102') 'An XML filter narrows a custom view' "ids: $($ids -join ',')"
+Invoke-Menu 'Clear Filter'; Wait-Quiet | Out-Null
+Check ([W]::ListCount($script:list) -eq $viewRows) 'Clear Filter brings back every event of the custom view' "$([W]::ListCount($script:list)) of $viewRows"
 Walk-Menus 'custom view open' ($skip + 'Delete Custom View')
 
 Select-Tree 'Custom Views/UI Walk View' | Out-Null; Wait-Quiet | Out-Null

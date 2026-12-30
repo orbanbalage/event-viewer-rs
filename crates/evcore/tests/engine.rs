@@ -316,8 +316,8 @@ fn streamed_logs_are_served_from_the_index_and_sorted_by_date() {
     // fake rows get older with position, so newest first is position order.
     assert_eq!(e.position(0), Some(0));
     assert_eq!(
-        e.with_row(2_999, |r| r.record_id),
-        Some(fake_row(2_999).record_id)
+        e.with_row(2_999, |r| r.time_created),
+        Some(fake_row(2_999).time_created)
     );
 }
 
@@ -428,4 +428,37 @@ fn large_logs_are_indexed_in_parallel_and_in_order() {
     for i in [0u64, 1, 60_000, 60_001, 119_999, 120_000, 180_000] {
         assert_eq!(e.with_row(i, |r| r.clone()), Some(fake_row(i)), "row {i}");
     }
+}
+
+#[test]
+fn xml_filter_narrows_a_custom_view() {
+    let mut backend = FakeBackend::new(20_000);
+    backend.counted = false;
+    let (e, rx) = engine(backend);
+    e.open(LogId::Query {
+        name: "View".into(),
+        xml: "<QueryList/>".into(),
+    });
+    wait_for(&rx, |n| {
+        matches!(n, Notice::CountChanged { complete: true, .. })
+    });
+    assert_eq!(view_ready(&rx), 20_000);
+    e.set_view(ViewSpec {
+        filter: ViewFilter::Query("*[System[(EventID=43)]]".into()),
+        ..Default::default()
+    });
+    // 43, 9043 and 18043. The other channel has events with the same record IDs, which must stay out.
+    assert_eq!(view_ready(&rx), 3);
+    let shown: Vec<u64> = (0..3).filter_map(|r| e.position(r)).collect();
+    assert_eq!(shown, [43, 9_043, 18_043]);
+    let target = std::env::temp_dir().join(format!("evcore-view-{}.evtx", std::process::id()));
+    e.export(
+        target.to_string_lossy().into(),
+        evcore::engine::ExportFormat::Evtx,
+        true,
+    );
+    let n = wait_for(&rx, |n| matches!(n, Notice::ExportDone { .. }));
+    assert!(matches!(n, Notice::ExportDone { result: Err(_) }), "{n:?}");
+    e.set_view(ViewSpec::default());
+    assert_eq!(view_ready(&rx), 20_000);
 }

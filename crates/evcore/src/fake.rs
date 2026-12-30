@@ -1,6 +1,6 @@
 //! A deterministic in-memory backend for tests and for running the UI without real logs.
 
-use crate::backend::{Backend, Error, OpenLog, Result};
+use crate::backend::{Backend, Error, OpenLog, RecordKey, Result};
 use crate::model::{Formatted, Level, LogId, LogNode, RowData};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,6 +49,19 @@ struct FakeLog {
     counted: bool,
     delay: Duration,
     pages_read: Arc<AtomicUsize>,
+    /// A custom view: rows alternate between two channels that use the same record IDs.
+    multi: bool,
+}
+
+impl FakeLog {
+    fn row(&self, i: u64) -> RowData {
+        let mut row = fake_row(i);
+        if self.multi {
+            row.channel = ["Application", "System"][(i % 2) as usize].into();
+            row.record_id = 100_000_000 - i / 2;
+        }
+        row
+    }
 }
 
 impl Backend for FakeBackend {
@@ -67,6 +80,7 @@ impl Backend for FakeBackend {
             counted: self.counted,
             delay: self.page_delay,
             pages_read: self.pages_read.clone(),
+            multi: matches!(log, LogId::Query { .. }),
         }))
     }
     fn enumerate(&self) -> Result<LogNode> {
@@ -90,7 +104,7 @@ impl OpenLog for FakeLog {
         std::thread::sleep(self.delay);
         self.pages_read.fetch_add(1, Ordering::SeqCst);
         let end = (first + len as u64).min(self.rows);
-        Ok((first..end).map(fake_row).collect())
+        Ok((first..end).map(|i| self.row(i)).collect())
     }
     fn format(&self, row: &RowData) -> Result<Formatted> {
         Ok(Formatted {
@@ -106,7 +120,7 @@ impl OpenLog for FakeLog {
         })
     }
     /// Understands only `EventID=N`, enough for tests.
-    fn matching_records(&self, query: &str) -> Result<Vec<u64>> {
+    fn matching_records(&self, query: &str) -> Result<Vec<RecordKey>> {
         let id: u32 = query
             .split("EventID=")
             .nth(1)
@@ -119,9 +133,12 @@ impl OpenLog for FakeLog {
             })
             .ok_or_else(|| Error::new("The fake backend only understands EventID=N."))?;
         Ok((0..self.rows)
-            .map(fake_row)
+            .map(|i| self.row(i))
             .filter(|r| r.event_id == id)
-            .map(|r| r.record_id)
+            .map(|r| RecordKey {
+                channel: self.multi.then(|| r.channel.as_str().into()),
+                record_id: r.record_id,
+            })
             .collect())
     }
 

@@ -4,6 +4,7 @@
 //! that filtering, sorting by any column and finding can look at every event in memory. Strings that repeat
 //! (provider, computer, user SID, channel) are stored once and referenced by number.
 
+use crate::backend::RecordKey;
 use crate::model::{Level, RowData};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -185,6 +186,32 @@ impl Index {
             channel: self.str(e.channel as u32).to_string(),
             locator: e.locator,
         })
+    }
+
+    /// Marks the entries that `records` names.
+    pub fn mark(&self, records: &[RecordKey]) -> Vec<bool> {
+        let mut keep = vec![false; self.len()];
+        // Only views over several logs name channels; this map is built for them alone.
+        let mut by_channel: Option<HashMap<(&str, u64), u32>> = None;
+        for r in records {
+            let found = match &r.channel {
+                None => self.entry_of_record(r.record_id),
+                Some(channel) => by_channel
+                    .get_or_insert_with(|| {
+                        self.entries
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| ((self.str(e.channel as u32), e.record_id), i as u32))
+                            .collect()
+                    })
+                    .get(&(&**channel, r.record_id))
+                    .copied(),
+            };
+            if let Some(i) = found {
+                keep[i as usize] = true;
+            }
+        }
+        keep
     }
 
     /// Finds the entry with this record ID. Logs read newest first have falling record IDs, so this is a binary

@@ -1,6 +1,6 @@
 //! The default backend: the Windows Event Log API (`wevtapi.dll`), which covers every log.
 
-use crate::backend::{Backend, Error, OpenLog, Result};
+use crate::backend::{Backend, Error, OpenLog, RecordKey, Result};
 use crate::model::{Formatted, Level, LogId, LogNode, RowData, WINDOWS_LOGS, channel_path};
 use crate::wide::{Wide, from_ptr, from_wide};
 use std::collections::HashMap;
@@ -488,33 +488,69 @@ impl OpenLog for ModernLog {
         self.kind == Kind::Seekable && self.count.is_some()
     }
 
-    fn matching_records(&self, query: &str) -> Result<Vec<u64>> {
+    fn matching_records(&self, query: &str) -> Result<Vec<RecordKey>> {
+        let context = "Running the XML filter";
         let structured = query.trim_start().starts_with('<');
+        let view_paths = match &self.id {
+            LogId::Query { xml, .. } => crate::customview::query_paths(xml),
+            _ => Vec::new(),
+        };
+        let text = if structured || view_paths.is_empty() {
+            query.to_string()
+        } else {
+            // The same condition for every log of the view. Windows skips the parts of a list it can't run, bad
+            // XPath included, so check it on a log everyone can read first to report a mistake.
+            QuerySpec {
+                path: Some(Wide::new("Application")),
+                query: Wide::new(query),
+                flags: EvtQueryChannelPath.0,
+            }
+            .run()
+            .map_err(|e| err(e, context))?;
+            crate::filter::query_list(&view_paths, query, None)
+        };
         let spec = QuerySpec {
-            path: if structured {
+            path: if text.trim_start().starts_with('<') {
                 None
             } else {
                 self.spec.path.clone()
             },
-            query: Wide::new(query),
+            query: Wide::new(&text),
             flags: (self.spec.flags & !EvtQueryReverseDirection.0) | EvtQueryForwardDirection.0,
         };
-        let context = "Running the XML filter";
         let mut cursor = Cursor {
             handle: spec.run().map_err(|e| err(e, context))?,
             next: 0,
         };
-        let render = record_id_context()?;
+        let by_channel = self.kind == Kind::Query;
+        let render = if by_channel {
+            system_context()?
+        } else {
+            record_id_context()?
+        };
         let mut buf = RenderBuffer::default();
         let mut out = Vec::new();
+        let mut last: std::sync::Arc<str> = "".into();
         loop {
             let events = cursor.next(1024).map_err(|e| err(e, context))?;
             if events.is_empty() {
                 break;
             }
             for ev in &events {
-                if let Some(id) = buf.first_u64(&render, ev) {
-                    out.push(id);
+                if by_channel {
+                    let row = buf.system_row(&render, ev, 0)?;
+                    if *last != *row.channel {
+                        last = row.channel.as_str().into();
+                    }
+                    out.push(RecordKey {
+                        channel: Some(last.clone()),
+                        record_id: row.record_id,
+                    });
+                } else if let Some(record_id) = buf.first_u64(&render, ev) {
+                    out.push(RecordKey {
+                        channel: None,
+                        record_id,
+                    });
                 }
             }
         }

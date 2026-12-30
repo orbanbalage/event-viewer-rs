@@ -1946,18 +1946,7 @@ fn filter_current_log(a: &App) {
     let filter = match out.result {
         FilterResult::Fields(f) if f.is_empty() => ViewFilter::None,
         FilterResult::Fields(f) => ViewFilter::Fields(f),
-        FilterResult::Query(q) => {
-            if matches!(a.current.borrow().as_ref(), Some(LogId::Query { .. })) {
-                dialogs::warn(
-                    a.hwnd,
-                    "XML filters work on a single log. To change which events a custom view shows, use Edit \
-                     Custom View.",
-                    "Filter",
-                );
-                return;
-            }
-            ViewFilter::Query(q)
-        }
+        FilterResult::Query(q) => ViewFilter::Query(q),
     };
     let mut spec = a.spec.borrow().clone();
     spec.filter = filter;

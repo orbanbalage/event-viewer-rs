@@ -937,18 +937,11 @@ fn compute_view(
     seq: u64,
 ) -> Result<Option<Vec<u32>>, Error> {
     let cancelled = || inner.lock().view_seq != seq;
-    // XML queries run in the Event Log service; map the matching record IDs back to positions.
+    // XML queries run in the Event Log service; map the matching events back to positions.
     let matched: Option<Vec<bool>> = match &spec.filter {
         ViewFilter::Query(q) => {
-            let ids = log.matching_records(q)?;
-            let ix = read(ix);
-            let mut keep = vec![false; ix.len()];
-            for id in ids {
-                if let Some(i) = ix.entry_of_record(id) {
-                    keep[i as usize] = true;
-                }
-            }
-            Some(keep)
+            let records = log.matching_records(q)?;
+            Some(read(ix).mark(&records))
         }
         _ => None,
     };
@@ -1555,6 +1548,13 @@ fn export_job(
         let positions: Vec<u64> = (0..rows)
             .filter_map(|r| if filtered { s.position(r) } else { Some(r) })
             .collect();
+        let view = matches!(s.log_id, Some(LogId::Query { .. }));
+        if view && filtered && !s.spec.filter.is_none() && format == ExportFormat::Evtx {
+            return Err(Error::new(
+                "A filtered custom view can't be saved as an event file. Save it as XML, text or CSV, or add the \
+                 filter to the view with Edit Custom View.",
+            ));
+        }
         let query = if filtered && !s.spec.filter.is_none() {
             query_for(&s, true)
         } else if matches!(s.log_id, Some(LogId::Query { .. })) {

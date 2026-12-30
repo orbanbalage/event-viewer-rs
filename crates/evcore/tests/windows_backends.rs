@@ -108,7 +108,7 @@ fn xml_filter_finds_the_same_events_as_the_index() {
     let records = log.matching_records(&query).expect("query");
     let expected = ix.entries.iter().filter(|e| e.event_id == id).count();
     assert_eq!(records.len(), expected, "event {id}");
-    assert!(records.iter().all(|r| ix.entry_of_record(*r).is_some()));
+    assert_eq!(ix.mark(&records).iter().filter(|m| **m).count(), expected);
 }
 
 #[test]
@@ -200,4 +200,35 @@ fn threads_read_and_format_the_same_events() {
             });
         }
     });
+}
+
+#[test]
+fn xml_filter_on_a_custom_view_finds_the_same_events_as_the_index() {
+    let paths = ["System".to_string(), "Application".to_string()];
+    let log = ModernBackend::new()
+        .open(&LogId::Query {
+            name: "Test view".into(),
+            xml: evcore::filter::query_list(&paths, "*[System[(Level=2 or Level=3)]]", None),
+        })
+        .expect("open");
+    let mut ix = evcore::index::Index::default();
+    let mut pos = 0;
+    loop {
+        let page = log.read_page(pos, 1024).expect("page");
+        if page.is_empty() {
+            break;
+        }
+        pos += page.len() as u64;
+        ix.push(&page);
+    }
+    let Some(id) = ix.entries.first().map(|e| e.event_id) else {
+        return;
+    };
+    let records = log
+        .matching_records(&format!("*[System[(EventID={id})]]"))
+        .expect("query");
+    for (e, marked) in ix.entries.iter().zip(ix.mark(&records)) {
+        assert_eq!(marked, e.event_id == id, "record {}", e.record_id);
+    }
+    assert!(log.matching_records("*[System[(EventID=").is_err());
 }
