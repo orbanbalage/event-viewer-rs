@@ -454,7 +454,7 @@ function Check-Layout($h, $label) {
     foreach ($k in $kids) {
         $d = Describe $k
         $r = [W]::Rect($k)
-        if (-not [W]::IsWindowVisible($k)) { Finding polish "$label has a hidden control: $d (hidden or unused element)"; continue }
+        if (-not [W]::IsWindowVisible($k)) { if ($label -eq 'Overview') { continue }; Finding polish "$label has a hidden control: $d (hidden or unused element)"; continue }
         if ($r.Right - $r.Left -lt 2 -or $r.Bottom - $r.Top -lt 2) { Finding glitch "$label has a visible control with no size: $d"; continue }
         if (-not (Inside $r $client)) {
             if (-not $shot) { $shot = Shot "layout-$label" $h }

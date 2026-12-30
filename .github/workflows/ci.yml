@@ -53,7 +53,7 @@ jobs:
       - run: cargo build --release
       - name: UI walk (custom views, attach task, overview, stop search)
         shell: powershell
-        run: .\scripts\ui-walk.ps1 -SkipMenuWalk -Only '^(list|custom views|attach task|overview|stop search)$' -OutDir "$env:RUNNER_TEMP\ui-walk"
+        run: .\scripts\ui-walk.ps1 -OutDir "$env:RUNNER_TEMP\ui-walk"
       - name: Upload UI walk report and screenshots
         if: always()
         uses: actions/upload-artifact@v4
