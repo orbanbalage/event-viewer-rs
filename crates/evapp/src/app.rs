@@ -12,6 +12,7 @@ use evcore::eventxml;
 use evcore::filter::query_list;
 use evcore::modern::{LogProperties, ModernBackend};
 use evcore::summary::{LevelSummary, Summary};
+use evcore::task::EventTask;
 use evcore::{
     Backend, Column, Engine, ExportFormat, Level, LogId, LogNode, Notice, RowData, Sort,
     ViewFilter, ViewSpec,
@@ -117,6 +118,7 @@ const IDM_STOP: u16 = 1024;
 const IDM_PROPERTIES: u16 = 1025;
 const IDM_COPY: u16 = 1026;
 const IDM_COPY_XML: u16 = 1027;
+const IDM_ATTACH_TASK: u16 = 1028;
 const IDM_CREATE_VIEW: u16 = 1030;
 const IDM_EDIT_VIEW: u16 = 1031;
 const IDM_DELETE_VIEW: u16 = 1032;
@@ -437,6 +439,7 @@ unsafe fn build_menu() -> HMENU {
         item(action, IDM_PROPERTIES, w!("&Event Properties\tEnter"));
         item(action, IDM_COPY, w!("&Copy Details as Text\tCtrl+C"));
         item(action, IDM_COPY_XML, w!("Copy as &XML\tCtrl+Shift+C"));
+        item(action, IDM_ATTACH_TASK, w!("Attach Tas&k To This Event..."));
         sep(action);
         item(action, IDM_CREATE_VIEW, w!("Create Custom &View..."));
         item(action, IDM_EDIT_VIEW, w!("E&dit Custom View..."));
@@ -2268,6 +2271,53 @@ fn copy_selected(a: &App, as_xml: bool) {
     }
 }
 
+fn attach_task(a: &App) {
+    let row = a
+        .selected
+        .get()
+        .and_then(|p| a.engine.with_row(p, |r| r.clone()));
+    let Some(row) = row else { return };
+    let channel = if row.channel.is_empty() {
+        log_name(a)
+    } else {
+        row.channel
+    };
+    let task = EventTask {
+        name: format!("{channel}_{}_{}", row.provider, row.event_id).replace(['/', '\\', ':'], "-"),
+        channel,
+        provider: row.provider,
+        event_id: row.event_id,
+        ..Default::default()
+    };
+    let browse = |owner| {
+        file_dialog(
+            owner,
+            false,
+            "Choose a Program",
+            "Programs (*.exe;*.bat;*.cmd;*.com)|*.exe;*.bat;*.cmd;*.com|All Files (*.*)|*.*",
+            "",
+            "",
+        )
+        .map(|(path, _)| path)
+    };
+    let Some(task) = dialogs::attach_task(a.hwnd, task, browse) else {
+        return;
+    };
+    set_status(a, 2, "Creating the task…");
+    run_in_background(a, move || {
+        UiEvent::Done(
+            "Attach Task",
+            evcore::task::create(&task).map(|()| {
+                format!(
+                    "Created the task \"{}\". Find it in Task Scheduler under {}.",
+                    task.name.trim(),
+                    evcore::task::TASK_FOLDER
+                )
+            }),
+        )
+    });
+}
+
 /// The SIDs and task numbers for the names typed in the filter boxes, from the open log and Windows.
 fn names_lookup() -> std::rc::Rc<dyn Fn(&evcore::Filter) -> evcore::filter::Names> {
     std::rc::Rc::new(|f| with_app(|a| a.engine.names(f)).unwrap_or_default())
@@ -2537,6 +2587,8 @@ fn toggle_menu(a: &App, id: u16, on: bool) {
 fn update_menu_state(a: &App) {
     let open = a.current.borrow().is_some();
     let channel = current_channel(a).is_some();
+    // A saved log gets no new events, so nothing could start a task.
+    let file = matches!(*a.current.borrow(), Some(LogId::File(_)));
     let view = current_view_index(a).is_some();
     let selected = a.selected.get().is_some();
     let filtered = !a.spec.borrow().filter.is_none();
@@ -2560,6 +2612,7 @@ fn update_menu_state(a: &App) {
     set(IDM_PROPERTIES, selected);
     set(IDM_COPY, selected);
     set(IDM_COPY_XML, selected);
+    set(IDM_ATTACH_TASK, selected && !file);
     set(IDM_EDIT_VIEW, view);
     set(IDM_DELETE_VIEW, view);
     set(IDM_EXPORT_VIEW, view);
@@ -2577,6 +2630,7 @@ fn context_menu(a: &App) {
         item(IDM_PROPERTIES, w!("Event &Properties"));
         item(IDM_COPY, w!("&Copy Details as Text"));
         item(IDM_COPY_XML, w!("Copy as &XML"));
+        item(IDM_ATTACH_TASK, w!("Attach Tas&k To This Event..."));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         item(IDM_FILTER, w!("&Filter Current Log..."));
         item(IDM_FIND, w!("F&ind..."));
@@ -2728,6 +2782,7 @@ fn on_command(id: u16) {
         IDM_PROPERTIES => show_properties(a),
         IDM_COPY => copy_selected(a, false),
         IDM_COPY_XML => copy_selected(a, true),
+        IDM_ATTACH_TASK => attach_task(a),
         IDM_CREATE_VIEW => create_or_edit_view(a, None),
         IDM_EDIT_VIEW => {
             if let Some(i) = current_view_index(a) {

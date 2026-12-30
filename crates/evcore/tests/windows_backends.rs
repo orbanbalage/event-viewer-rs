@@ -273,3 +273,70 @@ fn summary_counts_match_the_log() {
             .is_none()
     );
 }
+
+/// Creates a real task, so it runs only on CI's throwaway machines.
+#[test]
+fn an_attached_task_runs_when_its_event_is_logged() {
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        eprintln!("skipped: creates a scheduled task");
+        return;
+    }
+    let run = |exe: &str, args: &[&str]| {
+        let out = std::process::Command::new(exe)
+            .args(args)
+            .output()
+            .expect("run");
+        assert!(out.status.success(), "{exe} {args:?}: {out:?}");
+    };
+    let proof = std::env::temp_dir().join(format!("evcore-task-{}.txt", std::process::id()));
+    let name = format!("evcore test {}", std::process::id());
+    let task = evcore::task::EventTask {
+        name: name.clone(),
+        description: "made by a test".into(),
+        channel: "Application".into(),
+        provider: "EvTaskTest".into(),
+        event_id: 77,
+        program: "cmd.exe".into(),
+        arguments: format!("/c echo ran> \"{}\"", proof.display()),
+        directory: String::new(),
+    };
+    let event = |id: &str| {
+        run(
+            "eventcreate.exe",
+            &[
+                "/l",
+                "Application",
+                "/t",
+                "information",
+                "/so",
+                "EvTaskTest",
+                "/id",
+                id,
+                "/d",
+                "x",
+            ],
+        );
+    };
+    let appears = |seconds: u64| {
+        let start = Instant::now();
+        while start.elapsed().as_secs() < seconds {
+            if proof.exists() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        false
+    };
+    evcore::task::create(&task).expect("create");
+    let again = evcore::task::create(&task).expect_err("same name twice");
+    event("78");
+    let other = appears(5);
+    event("77");
+    let ran = appears(30);
+    let path = format!("\\{}\\{name}", evcore::task::TASK_FOLDER);
+    run("schtasks.exe", &["/delete", "/f", "/tn", &path]);
+    let _ = std::fs::remove_file(&proof);
+    assert!(again.message.contains("already a task"), "{again}");
+    assert!(!other, "another event ID must not start the task");
+    assert!(ran, "the task did not run");
+}
