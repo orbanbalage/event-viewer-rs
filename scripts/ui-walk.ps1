@@ -118,6 +118,12 @@ trap {
 function Enter-Section {
     if ($Only -and $script:currentArea -notmatch $Only) { throw 'section skipped' }
     Log "=== $($script:currentArea)"
+    # A box left open by the section before would block the main window for the rest of the run.
+    foreach ($h in Popups) {
+        if (-not [W]::IsWindow($h)) { continue }
+        Finding fail "A $(Kind $h) window '$([W]::GetText($h))' was left open: $(MessageText $h)" (Shot "left-open-$($script:currentArea)" $h)
+        if ((Kind $h) -eq 'message') { Answer $h @(2, 7, 1) } else { Close-Window $h }
+    }
 }
 
 # A step that throws is reported, and the walk goes on with the next section.
@@ -1668,7 +1674,8 @@ $bad = Join-Path $files 'not-a-view.xml'; Set-Content $bad '<nope/>'
 Invoke-Menu 'Import Custom View...'
 $fd = Find-FileDialog
 if ($fd) { Fill-FileDialog $fd $bad | Out-Null }
-Start-Sleep -Milliseconds 600
+# The message can come some seconds after the file dialog on a slow machine.
+if (-not $script:fileDialogSaid) { Wait-Until { @(Popups | Where-Object { (Kind $_) -eq 'message' }).Count } 15 | Out-Null }
 $popped = @($script:fileDialogSaid) + @(Handle-Popups 'import a file that is not a view' @(1))
 Check (@($popped | Where-Object { $_ -match 'message' }).Count) 'Importing a file that is not a view says so' ($popped -join ' | ')
 
