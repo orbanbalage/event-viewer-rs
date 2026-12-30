@@ -101,13 +101,12 @@ public static class W {
         return Utf16(Remote(list, 0x1073, (IntPtr)item, b, b.Length), 128);
     }
 
-    // WM_DPICHANGED with the RECT Windows suggests for the window.
-    public static void DpiChanged(IntPtr hwnd, int dpi, RECT r) {
-        byte[] b = new byte[16];
-        Array.Copy(BitConverter.GetBytes(r.Left), 0, b, 0, 4); Array.Copy(BitConverter.GetBytes(r.Top), 0, b, 4, 4);
-        Array.Copy(BitConverter.GetBytes(r.Right), 0, b, 8, 4); Array.Copy(BitConverter.GetBytes(r.Bottom), 0, b, 12, 4);
-        Remote(hwnd, 0x02E0, (IntPtr)(dpi | (dpi << 16)), b, 16);
-    }
+    // WM_DPICHANGED with the RECT Windows suggests for the window. Windows copies the RECT to the other process
+    // itself, as this is a system message.
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    static extern IntPtr SendRect(IntPtr h, uint msg, IntPtr w, ref RECT r);
+    [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int ht, bool paint);
+    public static void DpiChanged(IntPtr hwnd, int dpi, RECT r) { SendRect(hwnd, 0x02E0, (IntPtr)(dpi | (dpi << 16)), ref r); }
 
     // SB_GETTEXTW for one status bar part.
     public static string StatusPart(IntPtr sb, int part) {
@@ -332,6 +331,8 @@ try {
             Gap = $l.Left - $t.Right
         }
     }
+    # Small enough that 1.5 times the size still fits the runner's 1024 x 768 screen.
+    [W]::MoveWindow($script:main, 0, 0, 640, 440, $true) | Out-Null; Start-Sleep -Milliseconds 300
     $r = Rect $script:main
     $big = New-Object W+RECT
     $big.Left = $r.Left; $big.Top = $r.Top
