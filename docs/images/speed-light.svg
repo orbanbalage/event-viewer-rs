@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="150" viewBox="0 0 800 150" role="img" aria-label="Launch to first events on a 300,000-event log: event-viewer-rs 0.06 seconds, built-in Event Viewer 5.4 seconds" font-family="-apple-system,'Segoe UI',Inter,Helvetica,Arial,sans-serif" font-size="15">
+<text x="8" y="22" fill="#1f2328" font-weight="600">Launch to first events, 300,000-event log</text>
+<path d="M190 42V122" stroke="#d1d9e0"/>
+<text x="178" y="65" fill="#1f2328" font-weight="600" text-anchor="end">event-viewer-rs</text><path fill="#D34516" d="M190 49h2.8a2.8 4 0 0 1 2.8 4v14a2.8 4 0 0 1 -2.8 4H190z"/><text x="204" y="65" fill="#1f2328" font-weight="600">0.06 s</text>
+<text x="178" y="103" fill="#1f2328" text-anchor="end">Built-in Event Viewer</text><path fill="#8c959f" d="M190 87h516.0a4.0 4 0 0 1 4.0 4v14a4.0 4 0 0 1 -4.0 4H190z"/><text x="718" y="103" fill="#1f2328">5.4 s</text>
+<text x="8" y="143" fill="#59636e" font-size="12">Median of 3 runs on a GitHub windows-latest runner. Shorter is better.</text>
+</svg>
