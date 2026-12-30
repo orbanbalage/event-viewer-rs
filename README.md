@@ -14,6 +14,8 @@ A native replacement for `eventvwr.msc`, written in Rust. The window never freez
 ![Built with Rust](https://img.shields.io/badge/built_with-Rust-D34516?logo=rust)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3f8ae6)](LICENSE)
 
+<a href="https://buymeacoffee.com/orbanbalage"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" height="44" alt="Buy me a coffee"></a>
+
 [Get it](#get-it) · [What it does](#what-it-does) · [Shortcuts](#shortcuts) · [How it stays fast](#how-it-stays-fast) · [Code layout](#layout)
 
 </div>
