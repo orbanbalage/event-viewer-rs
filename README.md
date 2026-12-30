@@ -20,7 +20,7 @@ A native replacement for `eventvwr.msc`, written in Rust. The window never freez
 
 </div>
 
-<!-- TODO: main window screenshot goes here (docs/images/main-window.png), taken in Windows Sandbox. -->
+<img src="docs/images/main-window.png" alt="The main window with the System log open: the tree of logs, the event list and the details of the selected warning">
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-dark.svg">
