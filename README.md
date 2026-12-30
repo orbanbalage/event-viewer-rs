@@ -57,8 +57,10 @@ The Security log needs administrator rights: use **File > Restart as administrat
 - **Every log you know.** Windows Logs plus Applications and Services Logs, in the same three-pane layout. Analytic and Debug logs are one menu item away.
 - **Sort by any column.** Click a header, click again to reverse. Add, remove and drag columns.
 - **Filter and find.** By date, level, event ID, source, task, keywords, user and computer, or with your own XPath.
+- **See what went wrong.** Click **Event Viewer (Local)** to count the administrative events of the last hour, 24 hours and 7 days by level. Double-click one to open its log.
 - **Your custom views.** Uses the built-in viewer's XML format, so existing views import. Administrative Events is built in.
 - **Open and save.** Opens `.evtx`, `.evt` and `.etl`; saves `.evtx`, `.xml`, `.csv` and `.txt`.
+- **Run something when it happens again.** Attach a program to an event. It becomes a normal task in Task Scheduler.
 - **Manage logs.** Clear a log, or change its size, retention and enabled state (most logs need administrator rights).
 
 <details>
@@ -70,8 +72,9 @@ The Security log needs administrator rights: use **File > Restart as administrat
 | First events, 300,000-event log | 0.06 s | 5.4 s |
 | Filter, find, sort, custom views | ✅ | ✅ |
 | Open and save `.evtx` | ✅ | ✅ |
+| Overview, tasks attached to events | ✅ | ✅ |
 | Remote computers | ❌ | ✅ |
-| Subscriptions, tasks attached to events | ❌ | ✅ |
+| Subscriptions | ❌ | ✅ |
 
 </details>
 

@@ -17,7 +17,7 @@
       header, double-clicks and right-clicks rows, presses every keyboard shortcut;
     * runs the end-to-end checks (filter, find, properties, copy, save in all four formats, open saved log,
       custom views create/edit/export/import/delete, columns, detail pane modes, log properties, clear log,
-      new-event notice, analytic logs, classic reader, About, restart as administrator, exit);
+      new-event notice, attach task, overview, stopping a search, analytic logs, classic reader, About, restart as administrator, exit);
     * checks layout after every dialog opens and after resizing the main window: controls that overlap, stick
       out of their window, have clipped text, are misaligned with their label, are hidden, never get enabled,
       or have duplicate or missing keyboard mnemonics;
@@ -30,7 +30,7 @@
 param(
     [string]$Exe = (Join-Path $PSScriptRoot '..\target\release\event-viewer-rs.exe'),
     [string]$OutDir = $(if ($env:SBX_OUT) { Join-Path $env:SBX_OUT 'ui-walk' } else { Join-Path $env:TEMP 'event-viewer-rs-ui-walk' }),
-    [int]$MaxTreeItems = 400,
+    [int]$MaxTreeItems = 2000,
     [int]$HangMs = 2000,
     [switch]$Strict,
     # Skip the steps that change machine state (clear log, log size, restart as administrator).
@@ -252,7 +252,7 @@ function Watch($what) {
 # ---------------------------------------------------------------------------------------------------------------
 # Windows that pop up: dialogs, message boxes, file dialogs
 
-$knownDialogs = 'Filter Current Log', 'Custom View', 'Find', 'Add/Remove Columns', 'Event Properties', 'Log Properties'
+$knownDialogs = 'Filter Current Log', 'Custom View', 'Find', 'Add/Remove Columns', 'Event Properties', 'Log Properties', 'Attach Task To This Event'
 $script:explored = @{}
 
 function Popups {
@@ -1175,7 +1175,7 @@ Check (@($r.popped | Where-Object { $_ -match 'Event Properties' }).Count) 'Doub
 $r = Try-Command 'right-click a row' { [W]::Click($lc.Left + 60, $y, $true); Start-Sleep -Milliseconds 500; Shot 'context-menu' | Out-Null; [W]::Key(0x1B, $false, $false, $false) }
 Check ([W]::ListSelected($script:list) -eq 1) 'Right-clicking a row selects it'
 # Each item of the right-click menu, by position.
-$ctxItems = 'Event Properties', 'Copy Details as Text', 'Copy as XML', 'Filter Current Log...', 'Find...', 'Create Custom View...', 'Save All Events As...'
+$ctxItems = 'Event Properties', 'Copy Details as Text', 'Copy as XML', 'Attach Task To This Event...', 'Filter Current Log...', 'Find...', 'Create Custom View...', 'Save All Events As...'
 for ($i = 0; $i -lt $ctxItems.Count; $i++) {
     Set-Clipboard -Value 'before context menu'
     $idx = $i
@@ -1812,6 +1812,116 @@ $sel = [W]::ListSelected($script:list)
 Check ($sel -gt 1 -and (Row $sel) -eq $selText -and [W]::GetText($script:detail) -match 'event to select|106') 'F5 keeps the selected event when new ones arrive above it' "row 1 -> $sel; '$selText'"
 # Empty-state polish: a log with no events.
 $empty = Tree-Items | Where-Object { $_.path -match 'Windows Logs/Setup$' } | Select-Object -First 1
+
+} catch { Section-Failed $_ }
+$script:currentArea = 'attach task'
+try {
+Enter-Section
+if (-not $Safe) {
+    # A real task, for one of our own events: it writes a file when the event is logged again.
+    & eventcreate.exe /l Application /t warning /so EvUiWalk /id 108 /d 'ui-walk event with a task' 2>&1 | Out-Null
+    $mark = Join-Path $files 'task-ran.txt'
+    Select-Tree 'Windows Logs/Application' | Out-Null; Wait-Rows | Out-Null
+    [W]::Front($script:main); [W]::Key(0x74, $false, $false, $false)
+    Wait-Until { (Row 0) -match '108' } 15 | Out-Null
+    Select-Row 0
+    Invoke-Menu 'Attach Task To This Event...'
+    $d = Find-Dialog 'Attach Task To This Event'
+    if (-not $d) { Finding fail 'Attach Task To This Event opened no dialog' } else {
+        $name = [W]::GetText([W]::GetDlgItem($d, 100))
+        Check ($name -match 'EvUiWalk_108') 'Attach Task suggests a name from the event' $name
+        Press-Button $d 1 | Out-Null; Start-Sleep -Milliseconds 500
+        $popped = @(Handle-Popups 'attaching a task with no program' @(1) $null 0 $d)
+        Check ($popped.Count -and [W]::IsWindow($d)) 'Attach Task asks for a program' ($popped -join ' | ')
+        [W]::SetText([W]::GetDlgItem($d, 100), 'UI Walk Task')
+        [W]::SetText([W]::GetDlgItem($d, 102), "$env:SystemRoot\System32\cmd.exe")
+        [W]::SetText([W]::GetDlgItem($d, 104), "/c echo ran> `"$mark`"")
+        Shot 'attach-task-filled' $d | Out-Null
+        Press-Button $d 1 | Out-Null
+        Wait-Until { (Status) -match 'Created the task' -or @(Popups).Count } 20 | Out-Null
+        $popped = @(Handle-Popups 'creating the task' @(1))
+        Check ((Status) -match 'Created the task "UI Walk Task"' -and -not $popped.Count) 'Attach Task creates the task' "$(Status) $($popped -join ' | ')"
+        $task = Get-ScheduledTask -TaskPath '\Event Viewer Tasks\' -TaskName 'UI Walk Task' -ErrorAction SilentlyContinue
+        Check ([bool]$task) 'The task is in Task Scheduler, under Event Viewer Tasks'
+        if ($task) {
+            & eventcreate.exe /l Application /t warning /so EvUiWalk /id 108 /d 'ui-walk event with a task' 2>&1 | Out-Null
+            Check (Wait-Until { Test-Path $mark } 30) 'The task runs when its event is logged again'
+            Unregister-ScheduledTask -TaskPath '\Event Viewer Tasks\' -TaskName 'UI Walk Task' -Confirm:$false
+        }
+    }
+}
+
+# --- Overview: the top item of the tree --------------------------------------------------------------------------
+} catch { Section-Failed $_ }
+$script:currentArea = 'overview'
+try {
+Enter-Section
+Select-Tree 'Windows Logs/Application' | Out-Null; Wait-Rows | Out-Null
+Click-TreeItem ([W]::TreeNext($script:tree, [IntPtr]::Zero, 0))
+$script:ov = [IntPtr]::Zero
+Wait-Until { ($script:ov = [W]::GetDlgItem($script:main, 104)) -ne [IntPtr]::Zero -and [W]::ListCount($script:ov) -ge 6 } 60 | Out-Null
+Check ($script:ov -ne [IntPtr]::Zero -and [W]::ListCount($script:ov) -ge 6) 'The top tree item shows the overview' (Status)
+Check (-not [W]::IsWindowVisible($script:list) -and -not [W]::IsWindowVisible($script:detail)) 'The overview takes the place of the event list and the detail pane'
+Check-Layout $script:main 'Overview'
+Check-Paint $script:main 'Overview'
+Shot 'overview' | Out-Null
+$off = @('Filter Current Log...', 'Find...', 'Save All Events As...', 'Event Properties', 'Attach Task To This Event...' | Where-Object { (Menu-Item $_).enabled })
+Check (-not $off.Count) 'The commands that need a log are greyed on the overview' "still enabled: $($off -join ', ')"
+function Open-OverviewRow([int]$i) {
+    $rr = [W]::ListItemRect($script:ov, $i); $c = [W]::ClientScreenRect($script:ov)
+    $x = $c.Left + 60; $y = $c.Top + [int](($rr.Top + $rr.Bottom) / 2)
+    [W]::Front($script:main)
+    [W]::Click($x, $y, $false); Start-Sleep -Milliseconds 40; [W]::Click($x, $y, $false); Start-Sleep -Milliseconds 700
+}
+# Our own warnings are among the events of this hour.
+$rows = [W]::ListCount($script:ov)
+Open-OverviewRow 2
+Watch 'opening a level in the overview'
+Check ([W]::ListCount($script:ov) -gt $rows) 'Double-clicking a level lists its events' "$rows -> $([W]::ListCount($script:ov)) rows"
+Shot 'overview-level-open' | Out-Null
+$row = @(3..([W]::ListCount($script:ov) - 1) | Where-Object { [W]::ItemText($script:ov, $_, 2) -eq 'EvUiWalk' }) | Select-Object -First 1
+Check ([bool]$row) 'The overview lists the test events'
+if ($row) {
+    $id = [W]::ItemText($script:ov, $row, 1)
+    [W]::ListEnsureVisible($script:ov, $row)
+    Open-OverviewRow $row
+    Wait-Until { (Status) -match 'Filtered' } 20 | Out-Null; Wait-Rows | Out-Null
+    Check ([W]::GetDlgItem($script:main, 104) -eq [IntPtr]::Zero -and [W]::IsWindowVisible($script:list)) 'Double-clicking an event in the overview opens its log'
+    Check ((Row 0) -match "\b$id\b" -and (Status) -match 'Filtered') 'The log shows only that event' "$(Row 0); $(Status)"
+    Shot 'overview-event-open' | Out-Null
+    if ((Menu-Item 'Clear Filter').enabled) { Invoke-Menu 'Clear Filter'; Wait-Quiet | Out-Null }
+}
+
+# --- Stop Search while a search runs -------------------------------------------------------------------------------
+} catch { Section-Failed $_ }
+$script:currentArea = 'stop search'
+try {
+Enter-Section
+if (-not $Safe) {
+    # A search reads every message, so it needs a big log to last long enough to be stopped.
+    & (Join-Path $PSScriptRoot 'make-bench-log.ps1') -Count 100000 | Out-Null
+    $big = Join-Path $files 'big.evtx'
+    & wevtutil.exe epl EvBench $big
+    Remove-EventLog -LogName EvBench
+    Invoke-Menu 'Open Saved Log...'
+    $fd = Find-FileDialog
+    if ($fd) { Fill-FileDialog $fd $big | Out-Null }
+    Wait-Until { (Status) -match '100,?000' -and -not (Busy) } 60 | Out-Null
+    foreach ($way in 'menu', 'Esc') {
+        Invoke-Menu 'Find...'
+        $d = Find-Dialog 'Find'
+        if (-not $d) { Finding fail 'Find opened no dialog'; break }
+        [W]::SetText([W]::GetDlgItem($d, 100), 'no-such-text-anywhere-4711')
+        Press-Button $d 1 | Out-Null
+        $ran = Wait-Until { (Status) -match 'events checked' } 20 50
+        Check $ran "The status bar counts the events while a search runs ($way)" (Status)
+        if ($way -eq 'menu') { Invoke-Menu 'Stop Search or Save' } else { [W]::Front($script:main); [W]::Key(0x1B, $false, $false, $false) }
+        $stopped = Wait-Until { (Status) -match 'Search stopped' } 5 50
+        Check $stopped "Stop Search stops a running search ($way)" (Status)
+        Start-Sleep -Seconds 1
+        Check ((Status) -match 'Search stopped') "Nothing more comes from the stopped search ($way)" (Status)
+    }
+}
 
 # --- Every tree node ------------------------------------------------------------------------------------------------
 } catch { Section-Failed $_ }

@@ -183,7 +183,7 @@ Matches the built-in viewer's three-pane layout so it works as a drop-in:
 
 ## Out of scope
 
-Remote computers, attaching tasks to events, the overview/summary page, subscriptions, dark mode.
+Remote computers, subscriptions, dark mode.
 
 ## Unsafe code
 
