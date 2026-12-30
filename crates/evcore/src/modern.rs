@@ -1177,6 +1177,51 @@ pub fn admin_channels() -> Vec<String> {
     out
 }
 
+/// Counts the recent events of `channels` for the Overview page. `None` if `cancelled` said to stop.
+pub fn summarize(
+    channels: &[String],
+    now: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<crate::summary::Summary>> {
+    let render = system_context()?;
+    let mut buf = RenderBuffer::default();
+    let mut counter = crate::summary::Counter::new(now);
+    let mut unreadable = Vec::new();
+    for channel in channels {
+        let spec = QuerySpec {
+            path: Some(Wide::new(channel)),
+            query: Wide::new("*"),
+            flags: EvtQueryChannelPath.0 | EvtQueryReverseDirection.0,
+        };
+        let Ok(handle) = spec.run() else {
+            unreadable.push(channel.clone());
+            continue;
+        };
+        let mut cursor = Cursor { handle, next: 0 };
+        // Newest first, so reading stops at the first batch that is all too old. Asking Windows for the last 7 days
+        // instead would make it look at every event in the log.
+        loop {
+            if cancelled() {
+                return Ok(None);
+            }
+            let Ok(events) = cursor.next(256) else {
+                unreadable.push(channel.clone());
+                break;
+            };
+            let mut recent = false;
+            for ev in &events {
+                if let Ok(row) = buf.system_row(&render, ev, 0) {
+                    recent |= counter.add(&row);
+                }
+            }
+            if !recent {
+                break;
+            }
+        }
+    }
+    Ok(Some(counter.finish(unreadable)))
+}
+
 /// Reusable buffer for rendering system properties.
 #[derive(Default)]
 struct RenderBuffer {

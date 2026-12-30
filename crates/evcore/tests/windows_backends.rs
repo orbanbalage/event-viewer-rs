@@ -232,3 +232,44 @@ fn xml_filter_on_a_custom_view_finds_the_same_events_as_the_index() {
     }
     assert!(log.matching_records("*[System[(EventID=").is_err());
 }
+
+#[test]
+fn summary_counts_match_the_log() {
+    let id = LogId::Channel("System".into());
+    let now = evcore::engine::now_filetime();
+    let channels = ["System".to_string(), "No-Such-Log".to_string()];
+    let s = evcore::modern::summarize(&channels, now, &|| false)
+        .expect("summary")
+        .expect("not cancelled");
+    assert_eq!(s.unreadable, ["No-Such-Log"]);
+    let log = ModernBackend::new().open(&id).expect("open");
+    let day = 24 * 3600 * 10_000_000u64;
+    let mut week = 0;
+    let mut pos = 0;
+    loop {
+        let page = log.read_page(pos, 1024).expect("page");
+        pos += page.len() as u64;
+        week += page
+            .iter()
+            .filter(|r| r.time_created <= now && now - r.time_created <= 7 * day)
+            .count() as u64;
+        if page.len() < 1024 {
+            break;
+        }
+    }
+    let counted: u64 = s.levels.iter().map(|l| l.counts.week).sum();
+    // Events can arrive between the two reads.
+    assert!(counted.abs_diff(week) <= 20, "{counted} vs {week}");
+    let kinds: u64 = s
+        .levels
+        .iter()
+        .flat_map(|l| &l.kinds)
+        .map(|k| k.counts.week)
+        .sum();
+    assert_eq!(counted, kinds);
+    assert!(
+        evcore::modern::summarize(&channels, now, &|| true)
+            .expect("summary")
+            .is_none()
+    );
+}

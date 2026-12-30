@@ -11,6 +11,7 @@ pub mod fake;
 pub mod filter;
 pub mod index;
 pub mod model;
+pub mod summary;
 
 #[cfg(windows)]
 pub mod account;

@@ -11,9 +11,10 @@ use evcore::customview::{CustomView, administrative_events, new_file_name};
 use evcore::eventxml;
 use evcore::filter::query_list;
 use evcore::modern::{LogProperties, ModernBackend};
+use evcore::summary::{LevelSummary, Summary};
 use evcore::{
-    Backend, Column, Engine, ExportFormat, LogId, LogNode, Notice, RowData, Sort, ViewFilter,
-    ViewSpec,
+    Backend, Column, Engine, ExportFormat, Level, LogId, LogNode, Notice, RowData, Sort,
+    ViewFilter, ViewSpec,
 };
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
@@ -38,7 +39,7 @@ use windows::Win32::UI::HiDpi::{
     SystemParametersInfoForDpi,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, ReleaseCapture, SetCapture, VK_C, VK_ESCAPE, VK_F, VK_F3, VK_F5, VK_O,
+    GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_C, VK_ESCAPE, VK_F, VK_F3, VK_F5, VK_O,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -47,6 +48,8 @@ use windows::core::{PCWSTR, PWSTR, w};
 const WM_APP_NOTICE: u32 = WM_APP + 1;
 /// Results from the app's own background threads (log properties, clearing, ...).
 const WM_APP_UI: u32 = WM_APP + 2;
+/// Leave the overview for the event the user picked there.
+const WM_APP_OPEN_KIND: u32 = WM_APP + 3;
 /// Resource ID of the app icon in app.rc (MAKEINTRESOURCE(1)).
 const APP_ICON_ID: usize = 1;
 
@@ -94,6 +97,7 @@ const ID_TREE: usize = 100;
 const ID_LIST: usize = 101;
 const ID_DETAIL: usize = 102;
 const ID_STATUS: usize = 103;
+const ID_OVERVIEW: usize = 104;
 
 const IDM_EXIT: u16 = 1001;
 const IDM_REFRESH: u16 = 1002;
@@ -132,6 +136,8 @@ enum Target {
     /// A custom view, by index into `App::views`.
     View(usize),
     AdminEvents,
+    /// Event counts by level, on the top item of the tree.
+    Overview,
 }
 
 /// A custom view and the file it lives in.
@@ -146,6 +152,8 @@ enum UiEvent {
     /// A log management step finished: (dialog title, result text). Reopens the log on success.
     Done(&'static str, Result<String, evcore::Error>),
     AdminChannels(Vec<String>),
+    /// Counts for the Overview page, with the number of the request they answer. `None` if it was cancelled.
+    Summary(u64, Result<Option<Summary>, evcore::Error>),
 }
 
 /// Which event was selected before a refresh. Refreshing puts new events in front, so its position moves by as many
@@ -173,6 +181,9 @@ struct App {
     ui_queue: Arc<Mutex<VecDeque<UiEvent>>>,
     /// Tree item lParam - 1 -> what it opens.
     targets: RefCell<Vec<Target>>,
+    /// The tree item of each of `targets`.
+    tree_items: RefCell<Vec<HTREEITEM>>,
+    overview: Overview,
     current: RefCell<Option<LogId>>,
     current_target: RefCell<Option<Target>>,
     generation: Cell<u64>,
@@ -490,7 +501,10 @@ fn apply_scale(a: &App, dpi: i32) {
     a.scale.set(dpi);
     a.split_gap.set(5 * dpi / 96);
     if let Some(font) = ui_font(dpi) {
-        for h in [a.tree, a.list, a.detail, a.status] {
+        for h in [a.tree, a.list, a.detail, a.status]
+            .into_iter()
+            .chain(a.overview.list.get())
+        {
             send(h, WM_SETFONT, font.0 as usize, 1);
         }
         if let Some(old) = a.font.replace(Some(font)) {
@@ -515,6 +529,7 @@ fn dpi_changed(a: &App, dpi: i32) {
         let width = a.settings.borrow().width(*c) * dpi / 96;
         send(a.list, LVM_SETCOLUMNWIDTH, i, width as isize);
     }
+    size_overview_columns(a);
 }
 
 unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
@@ -598,6 +613,8 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
             queue,
             ui_queue: Arc::default(),
             targets: RefCell::default(),
+            tree_items: RefCell::default(),
+            overview: Overview::default(),
             current: RefCell::default(),
             current_target: RefCell::default(),
             generation: Cell::new(0),
@@ -665,6 +682,9 @@ fn layout(hwnd: HWND) {
         a.split_x.set(tree_w);
         a.split_y.set(list_h);
         let _ = MoveWindow(a.tree, 0, 0, tree_w, h, true);
+        if let Some(overview) = a.overview.list.get() {
+            let _ = MoveWindow(overview, right_x, 0, right_w, h, true);
+        }
         let _ = MoveWindow(a.list, right_x, 0, right_w, list_h, true);
         let _ = MoveWindow(
             a.detail,
@@ -945,6 +965,7 @@ fn open_log(a: &App, log: LogId) {
 
 /// Closes the open log, for a tree item that is only a folder.
 fn close_log(a: &App) {
+    hide_overview(a);
     a.pending_admin.set(false);
     *a.current_target.borrow_mut() = None;
     show_nothing(a, a.engine.close());
@@ -970,7 +991,11 @@ fn show_nothing(a: &App, generation: u64) {
 fn open_target(a: &App, target: Target) {
     *a.current_target.borrow_mut() = Some(target.clone());
     a.pending_admin.set(false);
+    if target != Target::Overview {
+        hide_overview(a);
+    }
     match target {
+        Target::Overview => show_overview(a),
         Target::Log(log) => open_log(a, log),
         Target::View(i) => {
             let log = a.views.borrow().get(i).map(|v| LogId::Query {
@@ -1001,6 +1026,316 @@ fn open_target(a: &App, target: Target) {
                 }
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Overview: event counts by level, shown in place of the event list for the top item of the tree
+
+/// Its list exists only while the page is shown.
+#[derive(Default)]
+struct Overview {
+    list: Cell<Option<HWND>>,
+    summary: RefCell<Option<Summary>>,
+    /// Levels whose events are listed below them.
+    expanded: RefCell<Vec<Level>>,
+    /// The kind of event whose log WM_APP_OPEN_KIND opens.
+    open_next: RefCell<Option<evcore::summary::Kind>>,
+    /// The number of the latest request; older ones stop.
+    request: Arc<std::sync::atomic::AtomicU64>,
+}
+
+const OVERVIEW_COLUMNS: [(&str, i32); 7] = [
+    ("Event Type", 150),
+    ("Event ID", 80),
+    ("Source", 260),
+    ("Log", 220),
+    ("Last hour", 90),
+    ("24 hours", 90),
+    ("7 days", 90),
+];
+/// The columns from here on are numbers, aligned right.
+const OVERVIEW_NUMBERS: usize = 4;
+
+/// A line of the overview: a level, or one kind of event below it.
+#[derive(Clone)]
+enum OverviewRow {
+    Level(LevelSummary),
+    Event(evcore::summary::Kind),
+}
+
+fn overview_row(a: &App, row: usize) -> Option<OverviewRow> {
+    let summary = a.overview.summary.borrow();
+    let expanded = a.overview.expanded.borrow();
+    let mut left = row;
+    for l in &summary.as_ref()?.levels {
+        if left == 0 {
+            return Some(OverviewRow::Level(LevelSummary {
+                kinds: l.kinds.first().cloned().into_iter().collect(),
+                ..*l
+            }));
+        }
+        left -= 1;
+        if expanded.contains(&l.level) {
+            if let Some(k) = l.kinds.get(left) {
+                return Some(OverviewRow::Event(k.clone()));
+            }
+            left -= l.kinds.len();
+        }
+    }
+    None
+}
+
+fn overview_rows(a: &App) -> usize {
+    let expanded = a.overview.expanded.borrow();
+    a.overview.summary.borrow().as_ref().map_or(0, |s| {
+        s.levels
+            .iter()
+            .map(|l| {
+                1 + if expanded.contains(&l.level) {
+                    l.kinds.len()
+                } else {
+                    0
+                }
+            })
+            .sum()
+    })
+}
+
+fn overview_text(a: &App, row: usize, subitem: i32) -> String {
+    let Some(row) = overview_row(a, row) else {
+        return String::new();
+    };
+    let counts = match &row {
+        OverviewRow::Level(l) => l.counts,
+        OverviewRow::Event(k) => k.counts,
+    };
+    match (subitem, row) {
+        (0, OverviewRow::Level(l)) => {
+            let mark = if l.kinds.is_empty() {
+                "    "
+            } else if a.overview.expanded.borrow().contains(&l.level) {
+                "\u{2212} "
+            } else {
+                "+ "
+            };
+            format!("{mark}{}", l.level.label())
+        }
+        (1, OverviewRow::Event(k)) => k.event_id.to_string(),
+        (2, OverviewRow::Event(k)) => k.provider,
+        (3, OverviewRow::Event(k)) => k.channel,
+        (4, _) => thousands(counts.hour),
+        (5, _) => thousands(counts.day),
+        (6, _) => thousands(counts.week),
+        _ => String::new(),
+    }
+}
+
+fn size_overview_columns(a: &App) {
+    if let Some(list) = a.overview.list.get() {
+        for (i, (_, width)) in OVERVIEW_COLUMNS.iter().enumerate() {
+            let width = width * a.scale.get() / 96;
+            send(list, LVM_SETCOLUMNWIDTH, i, width as isize);
+        }
+    }
+}
+
+fn show_overview(a: &App) {
+    show_nothing(a, a.engine.close());
+    *a.current.borrow_mut() = None;
+    if a.overview.list.get().is_none() {
+        // SAFETY: `a.hwnd` is the live main window; the class name is a static literal and the title is null.
+        let list = unsafe {
+            CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                WC_LISTVIEWW,
+                PCWSTR::null(),
+                WINDOW_STYLE(LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS)
+                    | WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP,
+                0,
+                0,
+                0,
+                0,
+                Some(a.hwnd),
+                Some(HMENU(std::ptr::without_provenance_mut(ID_OVERVIEW))),
+                None,
+                None,
+            )
+        };
+        let Ok(list) = list else { return };
+        let ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
+        send(list, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as usize, ex as isize);
+        if let Some(font) = a.font.get() {
+            send(list, WM_SETFONT, font.0 as usize, 0);
+        }
+        for (i, (title, _)) in OVERVIEW_COLUMNS.iter().enumerate() {
+            let mut text = wide(title);
+            let col = LVCOLUMNW {
+                mask: LVCF_TEXT | LVCF_SUBITEM | LVCF_FMT,
+                fmt: if i >= OVERVIEW_NUMBERS {
+                    LVCFMT_RIGHT
+                } else {
+                    LVCFMT_LEFT
+                },
+                pszText: PWSTR(text.as_mut_ptr()),
+                iSubItem: i as i32,
+                ..Default::default()
+            };
+            send(
+                list,
+                LVM_INSERTCOLUMNW,
+                i,
+                std::ptr::from_ref(&col) as isize,
+            );
+        }
+        a.overview.list.set(Some(list));
+        size_overview_columns(a);
+        show_event_panes(a, false);
+        layout(a.hwnd);
+    }
+    // The last counts stay up while new ones are made.
+    refresh_overview_rows(a);
+    set_status(
+        a,
+        2,
+        "Counting the administrative events of the last 7 days…",
+    );
+    let latest = a.overview.request.clone();
+    let request = latest.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let channels = a.admin_channels.borrow().clone();
+    run_in_background(a, move || {
+        let channels = channels.unwrap_or_else(evcore::modern::admin_channels);
+        let cancelled = || latest.load(std::sync::atomic::Ordering::SeqCst) != request;
+        let now = evcore::engine::now_filetime();
+        UiEvent::Summary(
+            request,
+            evcore::modern::summarize(&channels, now, &cancelled),
+        )
+    });
+}
+
+fn show_event_panes(a: &App, show: bool) {
+    for h in [a.list, a.detail] {
+        // SAFETY: both controls live as long as the App.
+        unsafe {
+            let _ = ShowWindow(h, if show { SW_SHOWNA } else { SW_HIDE });
+        }
+    }
+}
+
+fn hide_overview(a: &App) {
+    let Some(list) = a.overview.list.take() else {
+        return;
+    };
+    // Stops the count if it is still running.
+    a.overview
+        .request
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: `list` was created by `show_overview` and is destroyed only here.
+    unsafe {
+        let _ = DestroyWindow(list);
+    }
+    show_event_panes(a, true);
+    layout(a.hwnd);
+}
+
+fn overview_ready(a: &App, request: u64, result: Result<Option<Summary>, evcore::Error>) {
+    let latest = a.overview.request.load(std::sync::atomic::Ordering::SeqCst);
+    if request != latest || a.overview.list.get().is_none() {
+        return;
+    }
+    match result {
+        Ok(Some(summary)) => {
+            let hint = match summary.unreadable.as_slice() {
+                [] => "Administrative events of the last 7 days. Double-click a level or an event to see more."
+                    .to_string(),
+                [one] => format!("Not counted: {one}, which may need administrator rights."),
+                many => format!(
+                    "Not counted: {} and {} more logs, which may need administrator rights.",
+                    many[0],
+                    many.len() - 1
+                ),
+            };
+            let total: u64 = summary.levels.iter().map(|l| l.counts.week).sum();
+            *a.overview.summary.borrow_mut() = Some(summary);
+            refresh_overview_rows(a);
+            set_status(a, 0, &count_label(total, true));
+            set_status(a, 2, &hint);
+        }
+        Ok(None) => {}
+        Err(e) => set_status(a, 2, &e.message),
+    }
+}
+
+fn refresh_overview_rows(a: &App) {
+    if let Some(list) = a.overview.list.get() {
+        send(
+            list,
+            LVM_SETITEMCOUNT,
+            overview_rows(a),
+            LVSICF_NOSCROLL as isize,
+        );
+        // SAFETY: `list` is live until `hide_overview`.
+        unsafe {
+            let _ = InvalidateRect(Some(list), None, true);
+        }
+    }
+}
+
+/// Double-click or Enter: a level opens or closes, an event opens its log with a filter on that event.
+fn activate_overview_row(a: &App, row: usize) {
+    match overview_row(a, row) {
+        Some(OverviewRow::Level(l)) => {
+            {
+                let mut expanded = a.overview.expanded.borrow_mut();
+                match expanded.iter().position(|x| *x == l.level) {
+                    Some(i) => {
+                        expanded.remove(i);
+                    }
+                    None => expanded.push(l.level),
+                }
+            }
+            refresh_overview_rows(a);
+        }
+        Some(OverviewRow::Event(k)) => {
+            // Not from inside the list's own notification: opening the log destroys the list.
+            *a.overview.open_next.borrow_mut() = Some(k);
+            // SAFETY: posting to our own live window; no pointers are involved.
+            unsafe {
+                let _ = PostMessageW(Some(a.hwnd), WM_APP_OPEN_KIND, WPARAM(0), LPARAM(0));
+            }
+        }
+        None => {}
+    }
+}
+
+fn open_kind(a: &App) {
+    let Some(kind) = a.overview.open_next.borrow_mut().take() else {
+        return;
+    };
+    let target = Target::Log(LogId::Channel(kind.channel.clone()));
+    open_target(a, target.clone());
+    set_spec(
+        a,
+        ViewSpec {
+            filter: ViewFilter::Fields(kind.filter()),
+            ..Default::default()
+        },
+    );
+    let index = a
+        .targets
+        .borrow()
+        .iter()
+        .position(|t| same_target(t, &target));
+    let item = index.and_then(|i| a.tree_items.borrow().get(i).copied());
+    if let Some(item) = item {
+        send(a.tree, TVM_SELECTITEM, TVGN_CARET as usize, item.0);
+    }
+    // SAFETY: the list lives as long as the App.
+    unsafe {
+        let _ = SetFocus(Some(a.list));
     }
 }
 
@@ -1043,7 +1378,11 @@ fn reopen(a: &App) {
         })
     });
     if let Some(t) = target {
+        let overview = t == Target::Overview;
         open_target(a, t);
+        if overview {
+            return;
+        }
         *a.reselect.borrow_mut() = reselect;
         if spec != ViewSpec::default() {
             set_spec(a, spec);
@@ -1473,6 +1812,7 @@ fn handle_notices(a: &App) {
 
 fn populate_tree(a: &App) {
     a.targets.borrow_mut().clear();
+    a.tree_items.borrow_mut().clear();
     send(a.tree, TVM_DELETEITEM, 0, TVI_ROOT.0);
     let want = a
         .select_after
@@ -1480,7 +1820,14 @@ fn populate_tree(a: &App) {
         .take()
         .or_else(|| a.current_target.borrow().clone());
     let mut found = None;
-    let root = insert_item(a, "Event Viewer (Local)", None, TVI_ROOT, &want, &mut found);
+    let root = insert_item(
+        a,
+        "Event Viewer (Local)",
+        Some(Target::Overview),
+        TVI_ROOT,
+        &want,
+        &mut found,
+    );
     let custom = insert_item(a, "Custom Views", None, root, &want, &mut found);
     insert_item(
         a,
@@ -1578,6 +1925,9 @@ fn insert_item(
         0,
         std::ptr::from_ref(&insert) as isize,
     ));
+    if target.is_some() {
+        a.tree_items.borrow_mut().push(item);
+    }
     if found.is_none()
         && let (Some(t), Some(w)) = (&target, want)
         && same_target(t, w)
@@ -2115,6 +2465,7 @@ fn handle_ui_events(a: &App) {
                     open_target(a, Target::AdminEvents);
                 }
             }
+            UiEvent::Summary(request, result) => overview_ready(a, request, result),
             UiEvent::LogProperties(Err(e)) => {
                 set_status(a, 2, &e.message);
                 dialogs::warn(a.hwnd, &e.message, "Log Properties");
@@ -2199,7 +2550,7 @@ fn update_menu_state(a: &App) {
             );
         }
     };
-    set(IDM_REFRESH, open);
+    set(IDM_REFRESH, open || a.overview.list.get().is_some());
     set(IDM_SAVE_ALL, open);
     set(IDM_SAVE_FILTERED, filtered);
     set(IDM_FILTER, open);
@@ -2244,7 +2595,7 @@ fn context_menu(a: &App) {
 unsafe fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
     // SAFETY: the caller guarantees `lparam` is the NMHDR pointer of a WM_NOTIFY message.
     let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
-    // SAFETY: each cast follows a check of `hwndFrom` (our list or tree) and `code`, so `lparam` points to the
+    // SAFETY: each cast follows a check of `hwndFrom` (one of our lists or the tree) and `code`, so `lparam` points to the
     // struct that notification carries (NMLVDISPINFOW, NMLVCACHEHINT, NMLISTVIEW or NMTREEVIEWW). For
     // LVN_GETDISPINFOW at most `cchTextMax` UTF-16 units, NUL included, are copied into `pszText`, which the list
     // view sized to `cchTextMax`.
@@ -2296,6 +2647,34 @@ unsafe fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
                 }
                 _ => {}
             }
+        } else if Some(hdr.hwndFrom) == a.overview.list.get() {
+            match hdr.code {
+                LVN_GETDISPINFOW => {
+                    let info = &mut *(lparam.0 as *mut NMLVDISPINFOW);
+                    if (info.item.mask & LVIF_TEXT).0 != 0 && info.item.cchTextMax > 0 {
+                        let text = overview_text(a, info.item.iItem as usize, info.item.iSubItem);
+                        let mut buf = a.cell_text.borrow_mut();
+                        buf.clear();
+                        buf.extend(text.encode_utf16().take(info.item.cchTextMax as usize - 1));
+                        buf.push(0);
+                        std::ptr::copy_nonoverlapping(buf.as_ptr(), info.item.pszText.0, buf.len());
+                    }
+                    return Some(LRESULT(0));
+                }
+                NM_DBLCLK | NM_RETURN => {
+                    let row = send(
+                        hdr.hwndFrom,
+                        LVM_GETNEXTITEM,
+                        usize::MAX,
+                        LVNI_SELECTED as isize,
+                    );
+                    if let Ok(row) = usize::try_from(row) {
+                        activate_overview_row(a, row);
+                    }
+                    return Some(LRESULT(0));
+                }
+                _ => {}
+            }
         } else if hdr.hwndFrom == a.tree && hdr.code == TVN_SELCHANGEDW {
             let nm = &*(lparam.0 as *const NMTREEVIEWW);
             let index = nm.itemNew.lParam.0;
@@ -2308,7 +2687,9 @@ unsafe fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
                 let target = a.targets.borrow().get(index as usize - 1).cloned();
                 // Compare in its own statement so the borrow ends before open_target borrows mutably.
                 let already_open = target.is_some() && *a.current_target.borrow() == target;
-                if let (Some(t), false) = (target, already_open) {
+                // The tree selects its first item by itself when it gets the focus with nothing selected.
+                let unasked = target == Some(Target::Overview) && !by_user;
+                if let (Some(t), false) = (target, already_open || unasked) {
                     open_target(a, t);
                 }
             }
@@ -2598,6 +2979,10 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             with_app(handle_ui_events);
             LRESULT(0)
         }
+        WM_APP_OPEN_KIND => {
+            with_app(open_kind);
+            LRESULT(0)
+        }
         WM_INITMENUPOPUP => {
             with_app(update_menu_state);
             LRESULT(0)
@@ -2719,7 +3104,7 @@ fn splitter_at(a: &App, x: i32, y: i32) -> Drag {
     let (sx, sy) = (a.split_x.get(), a.split_y.get());
     if (sx..sx + gap).contains(&x) {
         Drag::Tree
-    } else if x >= sx + gap && (sy..sy + gap).contains(&y) {
+    } else if x >= sx + gap && (sy..sy + gap).contains(&y) && a.overview.list.get().is_none() {
         Drag::List
     } else {
         Drag::None
