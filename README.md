@@ -9,6 +9,7 @@
 A native replacement for `eventvwr.msc`, written in Rust. The window never freezes while logs load.
 
 [![CI](https://github.com/orbanbalage/event-viewer-rs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/orbanbalage/event-viewer-rs/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/orbanbalage/event-viewer-rs)](https://github.com/orbanbalage/event-viewer-rs/releases/latest)
 ![Windows 10 and later](https://img.shields.io/badge/Windows-10%2B-0078D4)
 ![Built with Rust](https://img.shields.io/badge/built_with-Rust-D34516?logo=rust)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3f8ae6)](LICENSE)
@@ -28,7 +29,15 @@ A native replacement for `eventvwr.msc`, written in Rust. The window never freez
 
 ## Get it
 
-There is no download yet. Building it takes a stable Rust toolchain:
+**[Download event-viewer-rs.exe](https://github.com/orbanbalage/event-viewer-rs/releases/latest/download/event-viewer-rs.exe)** for 64-bit Windows 10 or later. It's a single file with nothing to install. Older versions are on the [releases page](https://github.com/orbanbalage/event-viewer-rs/releases).
+
+The .exe isn't code-signed, so Windows may show "Windows protected your PC" the first time. Choose **More info**, then **Run anyway**.
+
+<details>
+<summary><b>Build it yourself</b></summary>
+<br>
+
+You need a stable Rust toolchain.
 
 ```
 git clone https://github.com/orbanbalage/event-viewer-rs
@@ -36,6 +45,8 @@ cd event-viewer-rs
 cargo build --release
 target\release\event-viewer-rs.exe
 ```
+
+</details>
 
 The Security log needs administrator rights: use **File > Restart as administrator**.
 
