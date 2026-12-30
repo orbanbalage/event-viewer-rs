@@ -14,7 +14,8 @@
     8. Find selects a matching event;
     9. Event Properties shows the event;
     10. Copy puts the event's details on the clipboard;
-    11. Clear Filter shows every event again.
+    11. Clear Filter shows every event again;
+    12. a change of display scaling to 150% and back resizes the window, columns, rows and splitter gap.
   Reads the controls with plain Win32 messages (UI Automation sees them only as panes), moves the real mouse,
   and saves a screenshot after each step to -OutDir. Exits 1 if any check fails.
 #>
@@ -98,6 +99,14 @@ public static class W {
         Array.Copy(BitConverter.GetBytes(128L), 0, b, 24, 8); fixups.Add(24);
         Array.Copy(BitConverter.GetBytes(511), 0, b, 32, 4);
         return Utf16(Remote(list, 0x1073, (IntPtr)item, b, b.Length), 128);
+    }
+
+    // WM_DPICHANGED with the RECT Windows suggests for the window.
+    public static void DpiChanged(IntPtr hwnd, int dpi, RECT r) {
+        byte[] b = new byte[16];
+        Array.Copy(BitConverter.GetBytes(r.Left), 0, b, 0, 4); Array.Copy(BitConverter.GetBytes(r.Top), 0, b, 4, 4);
+        Array.Copy(BitConverter.GetBytes(r.Right), 0, b, 8, 4); Array.Copy(BitConverter.GetBytes(r.Bottom), 0, b, 12, 4);
+        Remote(hwnd, 0x02E0, (IntPtr)(dpi | (dpi << 16)), b, 16);
     }
 
     // SB_GETTEXTW for one status bar part.
@@ -311,6 +320,32 @@ try {
     while ($t.Elapsed.TotalSeconds -lt 15) { $s = Status; if ($s -notmatch 'Filtered') { break }; Start-Sleep -Milliseconds 300 }
     Check 'clear filter shows every event' ($s -notmatch 'Filtered') "status: $s"
     Shot '11-unfiltered'
+
+    # 12. Display scaling. The runner has one monitor at 100%, so send the message Windows sends on a change.
+    function Sizes {
+        $w = Rect $script:main; $t = Rect $script:tree; $l = Rect $script:list
+        return [pscustomobject]@{
+            Window = $w.Right - $w.Left
+            Column = [int][W]::SendMessage($script:list, 0x101D, [IntPtr]1, [IntPtr]::Zero)      # LVM_GETCOLUMNWIDTH
+            TreeRow = [int][W]::SendMessage($script:tree, 0x111C, [IntPtr]::Zero, [IntPtr]::Zero) # TVM_GETITEMHEIGHT
+            RowsPerPixel = [int][W]::SendMessage($script:list, 0x1028, [IntPtr]::Zero, [IntPtr]::Zero) / ($l.Bottom - $l.Top) # LVM_GETCOUNTPERPAGE
+            Gap = $l.Left - $t.Right
+        }
+    }
+    $r = Rect $script:main
+    $big = New-Object W+RECT
+    $big.Left = $r.Left; $big.Top = $r.Top
+    $big.Right = $r.Left + [int](($r.Right - $r.Left) * 1.5); $big.Bottom = $r.Top + [int](($r.Bottom - $r.Top) * 1.5)
+    $s1 = Sizes
+    [W]::DpiChanged($script:main, 144, $big); Start-Sleep -Milliseconds 500
+    $s2 = Sizes
+    Shot '12-scaled-150'
+    Check '150% scaling enlarges window, columns, rows and gap' (
+        [math]::Abs($s2.Window - 1.5 * $s1.Window) -le 2 -and [math]::Abs($s2.Column - 1.5 * $s1.Column) -le 2 -and
+        $s2.TreeRow -ge 1.25 * $s1.TreeRow -and $s2.RowsPerPixel -le 0.85 * $s1.RowsPerPixel -and $s2.Gap -eq 7) "$s1 -> $s2"
+    [W]::DpiChanged($script:main, 96, $r); Start-Sleep -Milliseconds 500
+    $s3 = Sizes
+    Check 'back to 100% restores every size' ("$s3" -eq "$s1") "$s1 -> $s3"
 }
 finally {
     Stop-Process -Id $p.Id -ErrorAction SilentlyContinue

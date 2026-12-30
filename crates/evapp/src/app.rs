@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, CreateFontIndirectW, HBRUSH, HFONT, InvalidateRect, ScreenToClient,
+    COLOR_BTNFACE, CreateFontIndirectW, DeleteObject, HBRUSH, HFONT, InvalidateRect, ScreenToClient,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -35,6 +35,7 @@ use windows::Win32::UI::Controls::Dialogs::{
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    SystemParametersInfoForDpi,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, ReleaseCapture, SetCapture, VK_C, VK_ESCAPE, VK_F, VK_F3, VK_F5, VK_O,
@@ -205,7 +206,9 @@ struct App {
     /// "Listing logs…" is in the status bar until the tree arrives.
     listing: Cell<bool>,
     props_open: Cell<bool>,
-    scale: i32,
+    /// DPI of the monitor the window is on (96 = 100%).
+    scale: Cell<i32>,
+    font: Cell<Option<HFONT>>,
     /// Pane sizes as fractions of the window: tree width, and list height within the right side.
     tree_frac: Cell<f64>,
     list_frac: Cell<f64>,
@@ -460,7 +463,8 @@ unsafe fn build_menu() -> HMENU {
     }
 }
 
-unsafe fn ui_font() -> Option<HFONT> {
+/// The message font Windows uses at this DPI.
+fn ui_font(dpi: i32) -> Option<HFONT> {
     // SAFETY: `ncm` is a NONCLIENTMETRICSW with `cbSize` set, and its size is passed, as SPI_GETNONCLIENTMETRICS
     // requires.
     unsafe {
@@ -468,14 +472,48 @@ unsafe fn ui_font() -> Option<HFONT> {
             cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
             ..Default::default()
         };
-        SystemParametersInfoW(
-            SPI_GETNONCLIENTMETRICS,
+        SystemParametersInfoForDpi(
+            SPI_GETNONCLIENTMETRICS.0,
             ncm.cbSize,
             Some(std::ptr::from_mut(&mut ncm).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            0,
+            dpi as u32,
         )
         .ok()?;
-        Some(CreateFontIndirectW(&ncm.lfMessageFont))
+        let font = CreateFontIndirectW(&ncm.lfMessageFont);
+        (!font.is_invalid()).then_some(font)
+    }
+}
+
+/// Sizes everything that does not follow the window by itself for `dpi`: font, status bar parts, splitter gap.
+fn apply_scale(a: &App, dpi: i32) {
+    a.scale.set(dpi);
+    a.split_gap.set(5 * dpi / 96);
+    if let Some(font) = ui_font(dpi) {
+        for h in [a.tree, a.list, a.detail, a.status] {
+            send(h, WM_SETFONT, font.0 as usize, 1);
+        }
+        if let Some(old) = a.font.replace(Some(font)) {
+            // SAFETY: `old` was created by `ui_font`, and every control that used it has just been given `font`.
+            unsafe {
+                let _ = DeleteObject(old.into());
+            }
+        }
+    }
+    let parts = [200 * dpi / 96, 420 * dpi / 96, -1];
+    send(a.status, SB_SETPARTS, parts.len(), parts.as_ptr() as isize);
+    // Tab stops are in dialog units, which depend on the font.
+    dialog::set_label_column(a.detail);
+}
+
+/// The window moved to a monitor with another scaling, or the scaling of its monitor changed.
+fn dpi_changed(a: &App, dpi: i32) {
+    // Reads the widths at the old scale, so this comes first.
+    remember_columns(a);
+    apply_scale(a, dpi);
+    for (i, c) in a.columns.borrow().iter().enumerate() {
+        let width = a.settings.borrow().width(*c) * dpi / 96;
+        send(a.list, LVM_SETCOLUMNWIDTH, i, width as isize);
     }
 }
 
@@ -521,17 +559,6 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
         );
         let status = child(STATUSCLASSNAMEW, SBARS_SIZEGRIP, 0, ID_STATUS);
 
-        if let Some(font) = ui_font() {
-            for h in [tree, list, detail, status] {
-                SendMessageW(
-                    h,
-                    WM_SETFONT,
-                    Some(WPARAM(font.0 as usize)),
-                    Some(LPARAM(1)),
-                );
-            }
-        }
-
         let ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP;
         SendMessageW(
             list,
@@ -540,14 +567,6 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
             Some(LPARAM(ex as isize)),
         );
         let scale = GetDpiForWindow(hwnd).max(96) as i32;
-        let parts = [200 * scale / 96, 420 * scale / 96, -1];
-        SendMessageW(
-            status,
-            SB_SETPARTS,
-            Some(WPARAM(parts.len())),
-            Some(LPARAM(parts.as_ptr() as isize)),
-        );
-
         let queue: Arc<Mutex<VecDeque<Notice>>> = Arc::default();
         let q = queue.clone();
         let target = hwnd.0 as isize;
@@ -602,21 +621,22 @@ unsafe fn create_children(hwnd: HWND, instance: HINSTANCE, menu: HMENU) {
             searching: Cell::new(false),
             listing: Cell::new(false),
             props_open: Cell::new(false),
-            scale,
+            scale: Cell::new(scale),
+            font: Cell::new(None),
             tree_frac: Cell::new(0.22),
             list_frac: Cell::new(0.6),
             split_x: Cell::new(0),
             split_y: Cell::new(0),
-            split_gap: Cell::new(5 * scale / 96),
+            split_gap: Cell::new(0),
             dragging: Cell::new(Drag::None),
         };
         APP.with(|a| {
             let _ = a.set(app);
         });
         with_app(|a| {
+            apply_scale(a, scale);
             rebuild_columns(a);
             update_menu_checks(a);
-            dialog::set_label_column(a.detail);
         });
         SetTimer(Some(hwnd), NEW_EVENTS_TIMER, NEW_EVENTS_INTERVAL_MS, None);
         layout(hwnd);
@@ -722,7 +742,7 @@ fn rebuild_columns(a: &App) {
     let cols = a.settings.borrow().columns.clone();
     for (i, c) in cols.iter().enumerate() {
         let mut text = wide(c.title());
-        let width = a.settings.borrow().width(*c) * a.scale / 96;
+        let width = a.settings.borrow().width(*c) * a.scale.get() / 96;
         let col = LVCOLUMNW {
             mask: LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM,
             cx: width,
@@ -762,7 +782,9 @@ fn remember_columns(a: &App) {
     for (i, c) in cols.iter().enumerate() {
         let w = send(a.list, LVM_GETCOLUMNWIDTH, i, 0) as i32;
         if w > 0 {
-            s.widths.insert(c.key(), w * 96 / a.scale);
+            // Rounded, so moving between monitors does not shrink the columns bit by bit.
+            let scale = a.scale.get();
+            s.widths.insert(c.key(), (w * 96 + scale / 2) / scale);
         }
     }
     let ordered: Vec<Column> = order
@@ -2545,6 +2567,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_SIZE => {
+            layout(hwnd);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let dpi = ((wparam.0 & 0xFFFF) as i32).max(96);
+            with_app(|a| dpi_changed(a, dpi));
+            // SAFETY: for WM_DPICHANGED, `lparam` points to the RECT Windows suggests for the window, valid during
+            // the call.
+            if let Some(rc) = unsafe { (lparam.0 as *const RECT).as_ref() } {
+                // SAFETY: `hwnd` is the live window receiving this message.
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        rc.left,
+                        rc.top,
+                        rc.right - rc.left,
+                        rc.bottom - rc.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            // No WM_SIZE comes when the size stays the same.
             layout(hwnd);
             LRESULT(0)
         }
