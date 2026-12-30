@@ -23,10 +23,8 @@ struct Handle(EVT_HANDLE);
 // SAFETY: an EVT_HANDLE is not tied to the thread that created it, and `Handle` owns its handle exclusively
 // (closed once, in Drop), so moving it to another thread is sound.
 unsafe impl Send for Handle {}
-// SAFETY: `&Handle` only hands the handle value to wevtapi. Query cursors are serialised by a Mutex. The render
-// context and the publisher metadata handles are used from several worker threads at once, which relies on
-// wevtapi's internal locking (Microsoft does not document Evt* handles as thread-safe).
-unsafe impl Sync for Handle {}
+// Deliberately not Sync: Microsoft does not document Evt* handles as safe to use from two threads at once. A handle
+// that several threads need is behind a Mutex or in a `HandlePool`.
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -36,6 +34,37 @@ impl Drop for Handle {
                 let _ = EvtClose(self.0);
             }
         }
+    }
+}
+
+/// Interchangeable handles (same render context, same publisher) for several threads. Each use takes a handle out,
+/// so no two threads ever use the same one, and nobody waits: when all are taken, another is opened. The pool
+/// therefore grows to at most one handle per thread that uses it at the same time.
+#[derive(Default)]
+struct HandlePool(Mutex<Vec<Handle>>);
+
+impl HandlePool {
+    fn new(first: Handle) -> Self {
+        HandlePool(Mutex::new(vec![first]))
+    }
+
+    fn with<R, E>(
+        &self,
+        open: impl FnOnce() -> std::result::Result<Handle, E>,
+        f: impl FnOnce(&Handle) -> R,
+    ) -> std::result::Result<R, E> {
+        // A statement of its own, so the lock is released before `open` and `f` run.
+        let idle = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let handle = match idle {
+            Some(h) => h,
+            None => open()?,
+        };
+        let result = f(&handle);
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(handle);
+        Ok(result)
     }
 }
 
@@ -172,9 +201,7 @@ impl Backend for ModernBackend {
         };
         let query = spec.run().map_err(open_err)?;
         let lookup = spec.run().map_err(open_err)?;
-        // SAFETY: no value paths are passed, so there are no pointers to keep valid.
-        let render = unsafe { EvtCreateRenderContext(None, EvtRenderContextSystem.0) }
-            .map_err(|e| err(e, &context))?;
+        let render = system_context()?;
         let count = match (&spec.path, kind) {
             (Some(p), Kind::Seekable) => log_count(p, open_flag),
             _ => None,
@@ -194,7 +221,7 @@ impl Backend for ModernBackend {
                 next: 0,
             }),
             by_channel: Mutex::new(HashMap::new()),
-            render: Handle(render),
+            render: HandlePool::new(render),
             publishers: self.publishers.clone(),
         }))
     }
@@ -311,7 +338,8 @@ struct ModernLog {
     lookup: Mutex<Cursor>,
     /// For custom views: one query per channel, to re-find events by record ID.
     by_channel: Mutex<HashMap<String, Handle>>,
-    render: Handle,
+    /// Render contexts for the system properties.
+    render: HandlePool,
     publishers: PublisherCache,
 }
 
@@ -395,7 +423,15 @@ impl ModernLog {
     }
 }
 
-/// Owned wide string list for a render context.
+/// A render context for the system properties of an event.
+fn system_context() -> Result<Handle> {
+    // SAFETY: no value paths are passed, so there are no pointers to keep valid.
+    unsafe { EvtCreateRenderContext(None, EvtRenderContextSystem.0) }
+        .map(Handle)
+        .map_err(|e| err(e, "Preparing to read events"))
+}
+
+/// Render context for just the record ID.
 fn record_id_context() -> Result<Handle> {
     let path = Wide::new("Event/System/EventRecordID");
     let paths = [path.pcwstr()];
@@ -429,17 +465,19 @@ impl OpenLog for ModernLog {
                 .map_err(|e| err(e, &format!("Reading {}", self.id)))?
         };
         let mut buf = RenderBuffer::default();
-        events
-            .iter()
-            .enumerate()
-            .map(|(i, ev)| {
-                let mut row = buf.system_row(&self.render, ev, first + i as u64)?;
-                if self.kind == Kind::Query {
-                    row.locator = row.record_id;
-                }
-                Ok(row)
-            })
-            .collect()
+        self.render.with(system_context, |ctx| {
+            events
+                .iter()
+                .enumerate()
+                .map(|(i, ev)| {
+                    let mut row = buf.system_row(ctx, ev, first + i as u64)?;
+                    if self.kind == Kind::Query {
+                        row.locator = row.record_id;
+                    }
+                    Ok(row)
+                })
+                .collect()
+        })?
     }
 
     fn locator_is_position(&self) -> bool {
@@ -504,7 +542,7 @@ impl OpenLog for ModernLog {
             let message = match self.publishers.with_metadata(&row.provider, |m| {
                 format_message(m, event, EvtFormatMessageEvent.0)
             }) {
-                Some(Ok(text)) if !text.trim().is_empty() => text.trim_end().to_string(),
+                Ok(text) if !text.trim().is_empty() => text.trim_end().to_string(),
                 _ => missing_description(row, event),
             };
             Ok(Formatted {
@@ -666,7 +704,7 @@ struct PublisherCache {
 #[derive(Default)]
 struct PublisherState {
     /// `None` = we tried and the provider has no metadata; don't try again.
-    metadata: HashMap<String, Option<std::sync::Arc<Handle>>>,
+    metadata: HashMap<String, Option<std::sync::Arc<HandlePool>>>,
     tasks: HashMap<(String, u16), String>,
     opcodes: HashMap<(String, u8), String>,
     keywords: HashMap<(String, u64), String>,
@@ -683,28 +721,24 @@ impl PublisherCache {
             .map(Handle)
     }
 
-    /// Runs `f` with the provider's metadata handle (or `None` if it has none).
-    fn with_metadata<R>(&self, provider: &str, f: impl FnOnce(Option<&Handle>) -> R) -> Option<R> {
-        let cached = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .metadata
-            .get(provider)
-            .cloned();
-        let handle = match cached {
-            Some(h) => h,
-            None => {
-                let opened = Self::open_metadata(provider).map(std::sync::Arc::new);
-                let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if s.metadata.len() >= MAX_PUBLISHERS {
-                    s.metadata.clear();
-                }
-                s.metadata.insert(provider.to_string(), opened.clone());
-                opened
+    /// Runs `f` with a metadata handle for the provider that no other thread is using (or `None` if it has none).
+    fn with_metadata<R>(&self, provider: &str, f: impl Fn(Option<&Handle>) -> R) -> R {
+        let cached = self.lock().metadata.get(provider).cloned();
+        let pool = cached.unwrap_or_else(|| {
+            let opened =
+                Self::open_metadata(provider).map(|h| std::sync::Arc::new(HandlePool::new(h)));
+            let mut s = self.lock();
+            if s.metadata.len() >= MAX_PUBLISHERS {
+                s.metadata.clear();
             }
-        };
-        Some(f(handle.as_deref()))
+            s.metadata.insert(provider.to_string(), opened.clone());
+            opened
+        });
+        pool.and_then(|p| {
+            p.with(|| Self::open_metadata(provider).ok_or(()), |h| f(Some(h)))
+                .ok()
+        })
+        .unwrap_or_else(|| f(None))
     }
 
     /// Task category name, cached per (provider, task).
@@ -754,7 +788,6 @@ impl PublisherCache {
             .with_metadata(provider, |m| {
                 format_message(m, event, EvtFormatMessageOpcode.0)
             })
-            .and_then(|r| r.ok())
             .map(|n| n.trim().to_string())
             .unwrap_or_default();
         let name = if name.is_empty() && opcode == 0 {
@@ -776,7 +809,6 @@ impl PublisherCache {
             .with_metadata(provider, |m| {
                 format_message_multi(m, event, EvtFormatMessageKeyword.0)
             })
-            .and_then(|r| r.ok())
             .unwrap_or_default();
         if names.is_empty() {
             // Providers without metadata: name the standard bits ourselves, as the built-in viewer does.

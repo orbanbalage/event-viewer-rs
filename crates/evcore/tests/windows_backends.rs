@@ -173,3 +173,31 @@ fn reads_log_properties() {
             .any(|c| c == "System")
     );
 }
+
+/// Several logs opened from one backend share its publisher metadata, and one open log is read by several workers.
+#[test]
+fn threads_read_and_format_the_same_events() {
+    let backend = ModernBackend::new();
+    let id = LogId::Channel("System".into());
+    let first = backend.open(&id).expect("open");
+    let rows = first.read_page(0, 64).expect("page");
+    let expected: Vec<_> = rows
+        .iter()
+        .map(|r| first.format(r).expect("format"))
+        .collect();
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                let own = backend.open(&id).expect("open");
+                for (row, want) in rows.iter().zip(&expected) {
+                    let got = own.format(row).expect("format");
+                    assert_eq!(got.message, want.message);
+                    assert_eq!(got.opcode, want.opcode);
+                    assert_eq!(got.keywords, want.keywords);
+                    let again = first.read_page(row.locator, 1).expect("row");
+                    assert_eq!(again[0].record_id, row.record_id);
+                }
+            });
+        }
+    });
+}
