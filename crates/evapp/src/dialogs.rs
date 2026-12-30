@@ -6,6 +6,7 @@ use crate::timefmt::{from_local_systemtime, local_date_time, to_local_systemtime
 use evcore::filter::{LOGGED_CHOICES, Logged, Names, STANDARD_KEYWORDS, split_list};
 use evcore::model::FILTER_LEVELS;
 use evcore::modern::{LogProperties, Retention};
+use evcore::task::EventTask;
 use evcore::{Column, Filter};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -495,6 +496,97 @@ pub fn find(owner: HWND, text: &str, down: bool) -> Option<(String, bool)> {
     modal(owner, &t, h.clone());
     let h = h.borrow();
     h.ok.then(|| (h.text.clone(), h.down))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Attach Task To This Event
+
+const T_NAME: u16 = 100;
+const T_DESC: u16 = 101;
+const T_PROGRAM: u16 = 102;
+const T_BROWSE: u16 = 103;
+const T_ARGS: u16 = 104;
+const T_DIR: u16 = 105;
+
+struct TaskDlg {
+    task: EventTask,
+    browse: fn(HWND) -> Option<String>,
+    ok: bool,
+}
+
+impl Handler for TaskDlg {
+    fn init(&mut self, dlg: HWND) {
+        set_text(dlg, T_NAME, &self.task.name);
+    }
+    fn command(&mut self, dlg: HWND, id: u16, _code: u16) -> Option<isize> {
+        match id {
+            T_BROWSE => {
+                if let Some(path) = (self.browse)(dlg) {
+                    set_text(dlg, T_PROGRAM, &path);
+                }
+            }
+            IDOK_ => {
+                self.task.name = get_text(dlg, T_NAME);
+                self.task.description = get_text(dlg, T_DESC);
+                self.task.program = get_text(dlg, T_PROGRAM);
+                self.task.arguments = get_text(dlg, T_ARGS);
+                self.task.directory = get_text(dlg, T_DIR);
+                if let Some(p) = self.task.problem() {
+                    message(dlg, p, "Attach Task", MB_OK | MB_ICONWARNING);
+                    return None;
+                }
+                self.ok = true;
+                return Some(IDOK_ as isize);
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Asks which program to start when the event in `task` is logged again.
+pub fn attach_task(
+    owner: HWND,
+    task: EventTask,
+    browse: fn(HWND) -> Option<String>,
+) -> Option<EventTask> {
+    let mut t = Template::new("Attach Task To This Event", 300, 160);
+    let trigger = format!(
+        "Starts a program each time event {} from {} is logged in {}.",
+        task.event_id, task.provider, task.channel
+    )
+    // A single & would underline the next letter.
+    .replace('&', "&&");
+    t.label(&trigger, 7, 7, 286, 18)
+        .label("&Name:", 7, 32, 70, 10)
+        .item("EDIT", "", T_NAME, EDIT, 80, 30, 213, 13)
+        .label("&Description:", 7, 50, 70, 10)
+        .item("EDIT", "", T_DESC, EDIT, 80, 48, 213, 13)
+        .label("&Program or script:", 7, 68, 70, 10)
+        .item("EDIT", "", T_PROGRAM, EDIT, 80, 66, 158, 13)
+        .button("&Browse...", T_BROWSE, 243, 65, 50)
+        .label("&Arguments:", 7, 86, 70, 10)
+        .item("EDIT", "", T_ARGS, EDIT, 80, 84, 213, 13)
+        .label("&Start in:", 7, 104, 70, 10)
+        .item("EDIT", "", T_DIR, EDIT, 80, 102, 213, 13)
+        .label(
+            "It runs as you, while you are signed in. Change or delete it later in Task Scheduler, under Event \
+             Viewer Tasks.",
+            7,
+            120,
+            286,
+            18,
+        )
+        .button("Create", IDOK_, 189, 139, 50)
+        .button("Cancel", IDCANCEL_, 243, 139, 50);
+    let h = Rc::new(RefCell::new(TaskDlg {
+        task,
+        browse,
+        ok: false,
+    }));
+    modal(owner, &t, h.clone());
+    let h = h.borrow();
+    h.ok.then(|| h.task.clone())
 }
 
 // ---------------------------------------------------------------------------------------------------------------

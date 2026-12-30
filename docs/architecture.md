@@ -109,7 +109,7 @@ Custom views use the built-in viewer's `<ViewerConfig>` XML, so views can be sha
   with values. Seeking is supported for Admin and Operational channels and `.evtx` files.
 - **Analytic and Debug channels** (hidden by default, as in the built-in viewer) do not support seeking or a record
   count. For those the backend streams forward and the list grows as pages arrive.
-- **Formatting:** `EvtFormatMessage` with a cached publisher metadata handle per provider (LRU of 64). Task, opcode
+- **Formatting:** `EvtFormatMessage` with cached publisher metadata handles (up to 256 providers). Task, opcode
   and level names are cached by `(provider, id)` after the first lookup. On Windows 11 24H2/25H2, reusing a metadata
   handle returns wrong Security task names
   ([details](https://eventlogxp.com/blog/?p=602)), so task names are resolved with a freshly opened handle once per
@@ -139,6 +139,13 @@ Shown in the Action menu when `%SystemRoot%\System32\els.dll` exists. If the sna
 `HKLM\Software\Microsoft\MMC\SnapIns`), we write a minimal `.msc` console file to a temp folder and start `mmc.exe`
 with it. If it is not registered, the command explains that registering it needs `regsvr32 els.dll` as admin, and
 offers to run that elevated only when the user clicks.
+
+### Handles and threads
+
+Microsoft doesn't document `Evt*` handles as safe to use from two threads at once, so our `Handle` type is `Send` but
+not `Sync`, and the compiler rejects sharing one. Query cursors sit behind a `Mutex`. Render contexts and publisher
+metadata come from a `HandlePool`: each use takes a handle out and puts it back, and opens another if all are taken, so
+the formatter threads never share a handle and never wait for each other.
 
 ## UI (evapp)
 
@@ -176,7 +183,7 @@ Matches the built-in viewer's three-pane layout so it works as a drop-in:
 
 ## Out of scope
 
-Remote computers, attaching tasks to events, the overview/summary page, subscriptions, dark mode.
+Remote computers, subscriptions, dark mode.
 
 ## Unsafe code
 

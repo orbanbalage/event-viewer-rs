@@ -84,7 +84,7 @@ $stage = Join-Path ([IO.Path]::GetTempPath()) "event-viewer-rs-sbx-$PID"
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'scripts\ui-walk') | Out-Null
 Copy-Item (Join-Path $root 'target\release\event-viewer-rs.exe') $stage
-Copy-Item (Join-Path $root 'scripts\ui-walk.ps1'), (Join-Path $root 'scripts\ui-test.ps1'), (Join-Path $root "scripts\$Script") (Join-Path $stage 'scripts')
+Copy-Item (Join-Path $root 'scripts\ui-walk.ps1'), (Join-Path $root 'scripts\ui-test.ps1'), (Join-Path $root 'scripts\make-bench-log.ps1'), (Join-Path $root "scripts\$Script") (Join-Path $stage 'scripts')
 Copy-Item (Join-Path $root 'scripts\ui-walk\Win32.cs') (Join-Path $stage 'scripts\ui-walk')
 
 $guest = 'C:\apps\event-viewer-rs'

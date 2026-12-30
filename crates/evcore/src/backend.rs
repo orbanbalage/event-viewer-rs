@@ -4,6 +4,7 @@
 
 use crate::model::{Formatted, LogId, LogNode, RowData};
 use std::fmt;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
@@ -75,6 +76,14 @@ pub trait Backend: Send + Sync {
 }
 
 /// An opened log. Rows are addressed by position, 0 = newest.
+/// Identifies an event. Record IDs are unique within a channel, so a view over several logs needs both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordKey {
+    /// `None` when the open log is a single log, where the ID is enough.
+    pub channel: Option<Arc<str>>,
+    pub record_id: u64,
+}
+
 pub trait OpenLog: Send + Sync {
     /// Number of events, if the log can tell us without reading them all.
     /// `None` means the engine must stream pages until `read_page` returns fewer rows than asked.
@@ -106,8 +115,9 @@ pub trait OpenLog: Send + Sync {
         self.count().is_some()
     }
 
-    /// Record IDs of the events that match an XPath expression or a `<QueryList>`, for a filter typed as XML.
-    fn matching_records(&self, query: &str) -> Result<Vec<u64>> {
+    /// The events that match an XPath expression or a `<QueryList>`, for a filter typed as XML. May include events
+    /// that are not in this log or view.
+    fn matching_records(&self, query: &str) -> Result<Vec<RecordKey>> {
         let _ = query;
         Err(Error::new("This log can't be filtered with an XML query."))
     }

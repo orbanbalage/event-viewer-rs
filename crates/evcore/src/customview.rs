@@ -48,27 +48,32 @@ impl CustomView {
 
     /// The logs the view reads (the `Path` of each `Select`).
     pub fn paths(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let mut rest = self.query.as_str();
-        while let Some(i) = rest.find("<Select") {
-            rest = &rest[i..];
-            let Some(gt) = rest.find('>') else { break };
-            let tag = &rest[..gt];
-            if let Some(p) = tag.find("Path=") {
-                let v = &tag[p + 5..];
-                if let Some(q) = v.chars().next()
-                    && let Some(end) = v[1..].find(q)
-                {
-                    let path = unescape(&v[1..1 + end]);
-                    if !out.contains(&path) {
-                        out.push(path);
-                    }
+        query_paths(&self.query)
+    }
+}
+
+/// The logs a `<QueryList>` reads (the `Path` of each `Select`).
+pub fn query_paths(query: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = query;
+    while let Some(i) = rest.find("<Select") {
+        rest = &rest[i..];
+        let Some(gt) = rest.find('>') else { break };
+        let tag = &rest[..gt];
+        if let Some(p) = tag.find("Path=") {
+            let v = &tag[p + 5..];
+            if let Some(q) = v.chars().next()
+                && let Some(end) = v[1..].find(q)
+            {
+                let path = unescape(&v[1..1 + end]);
+                if !out.contains(&path) {
+                    out.push(path);
                 }
             }
-            rest = &rest[gt..];
         }
-        out
+        rest = &rest[gt..];
     }
+    out
 }
 
 /// The built-in "Administrative Events" view: Critical, Error and Warning events from every Admin log.

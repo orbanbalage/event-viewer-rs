@@ -14,7 +14,9 @@
     8. Find selects a matching event;
     9. Event Properties shows the event;
     10. Copy puts the event's details on the clipboard;
-    11. Clear Filter shows every event again.
+    11. Clear Filter shows every event again;
+    12. the top item of the tree shows event counts by level, and an event there opens its log, filtered;
+    13. a change of display scaling to 150% and back resizes the window, columns, rows and splitter gap.
   Reads the controls with plain Win32 messages (UI Automation sees them only as panes), moves the real mouse,
   and saves a screenshot after each step to -OutDir. Exits 1 if any check fails.
 #>
@@ -98,6 +100,21 @@ public static class W {
         Array.Copy(BitConverter.GetBytes(128L), 0, b, 24, 8); fixups.Add(24);
         Array.Copy(BitConverter.GetBytes(511), 0, b, 32, 4);
         return Utf16(Remote(list, 0x1073, (IntPtr)item, b, b.Length), 128);
+    }
+
+    // WM_DPICHANGED with the RECT Windows suggests for the window. Windows copies the RECT to the other process
+    // itself, as this is a system message.
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    static extern IntPtr SendRect(IntPtr h, uint msg, IntPtr w, ref RECT r);
+    [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int ht, bool paint);
+    public static void DpiChanged(IntPtr hwnd, int dpi, RECT r) { SendRect(hwnd, 0x02E0, (IntPtr)(dpi | (dpi << 16)), ref r); }
+
+    // LVM_GETITEMRECT (whole row), in list client coordinates.
+    public static RECT RowRect(IntPtr list, int row) {
+        byte[] b = Remote(list, 0x100E, (IntPtr)row, new byte[16], 16);
+        RECT r; r.Left = BitConverter.ToInt32(b, 0); r.Top = BitConverter.ToInt32(b, 4);
+        r.Right = BitConverter.ToInt32(b, 8); r.Bottom = BitConverter.ToInt32(b, 12);
+        return r;
     }
 
     // SB_GETTEXTW for one status bar part.
@@ -311,6 +328,73 @@ try {
     while ($t.Elapsed.TotalSeconds -lt 15) { $s = Status; if ($s -notmatch 'Filtered') { break }; Start-Sleep -Milliseconds 300 }
     Check 'clear filter shows every event' ($s -notmatch 'Filtered') "status: $s"
     Shot '11-unfiltered'
+
+    # 12. Overview.
+    $tr = Rect $script:tree
+    $rowHeight = [int][W]::SendMessage($script:tree, 0x111C, [IntPtr]::Zero, [IntPtr]::Zero)
+    $rootItem = [W]::SendMessage($script:tree, 0x110A, [IntPtr]::Zero, [IntPtr]::Zero)      # TVM_GETNEXTITEM, TVGN_ROOT
+    [W]::SendMessage($script:tree, 0x1114, [IntPtr]::Zero, $rootItem) | Out-Null            # TVM_ENSUREVISIBLE
+    Click ($tr.Left + 60) ($tr.Top + 2 + $rowHeight / 2)
+    $ov = [W]::GetDlgItem($script:main, 104)
+    function OvCount { return [int][W]::SendMessage($ov, 0x1004, [IntPtr]::Zero, [IntPtr]::Zero) }
+    function OvRow($i) { return @((0..6) | ForEach-Object { [W]::ItemText($ov, $i, $_) }) }
+    function OvOpen($i) {
+        $rr = [W]::RowRect($ov, $i); $lr = Rect $ov
+        $x = $lr.Left + 60; $y = $lr.Top + 2 + ($rr.Top + $rr.Bottom) / 2
+        [W]::SetCursorPos([int]$x, [int]$y) | Out-Null; Start-Sleep -Milliseconds 100
+        1..2 | ForEach-Object { [W]::mouse_event([W]::DOWN, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event([W]::UP, 0, 0, 0, [UIntPtr]::Zero) }
+        Start-Sleep -Milliseconds 700
+    }
+    $t = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($t.Elapsed.TotalSeconds -lt 60 -and (OvCount) -lt 6) { Start-Sleep -Milliseconds 200 }
+    $n = OvCount
+    $levels = if ($n) { (0..($n - 1)) | ForEach-Object { (OvRow $_)[0].Trim(' +') } } else { @() }
+    Check 'overview lists the levels' (($levels | Select-Object -First 4) -join ',' -eq 'Critical,Error,Warning,Information') "$($levels -join ',') after $([math]::Round($t.Elapsed.TotalSeconds, 1)) s; status: $(Status)"
+    $info = OvRow 3
+    $counts = $info[4..6] | ForEach-Object { [int]($_ -replace ',', '') }
+    Check 'overview counts this hour, day and week' ($counts[0] -ge 1 -and $counts[1] -ge $counts[0] -and $counts[2] -ge $counts[1]) ($info -join ' | ')
+    Shot '12a-overview'
+    OvOpen 3
+    $kind = OvRow 4
+    Check 'double-clicking a level lists its events' ((OvCount) -gt $n -and $kind[1] -match '^\d+$') "$(OvCount) rows; $($kind -join ' | ')"
+    Shot '12b-expanded'
+    OvOpen 4
+    $first = @(); $t = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($t.Elapsed.TotalSeconds -lt 30) {
+        $first = @((0..3) | ForEach-Object { [W]::ItemText($script:list, 0, $_) })
+        if ((Status) -match 'Filtered' -and $first[3] -eq $kind[1]) { break }
+        Start-Sleep -Milliseconds 300
+    }
+    Check 'an event in the overview opens its log, filtered' ($first[3] -eq $kind[1] -and $first[2] -eq $kind[2] -and [W]::GetDlgItem($script:main, 104) -eq [IntPtr]::Zero) "$($first -join ' | '); status: $(Status)"
+    Shot '12c-instances'
+
+    # 13. Display scaling. The runner has one monitor at 100%, so send the message Windows sends on a change.
+    function Sizes {
+        $w = Rect $script:main; $t = Rect $script:tree; $l = Rect $script:list
+        return [pscustomobject]@{
+            Window = $w.Right - $w.Left
+            Column = [int][W]::SendMessage($script:list, 0x101D, [IntPtr]1, [IntPtr]::Zero)      # LVM_GETCOLUMNWIDTH
+            TreeRow = [int][W]::SendMessage($script:tree, 0x111C, [IntPtr]::Zero, [IntPtr]::Zero) # TVM_GETITEMHEIGHT
+            RowsPerPixel = [int][W]::SendMessage($script:list, 0x1028, [IntPtr]::Zero, [IntPtr]::Zero) / ($l.Bottom - $l.Top) # LVM_GETCOUNTPERPAGE
+            Gap = $l.Left - $t.Right
+        }
+    }
+    # Small enough that 1.5 times the size still fits the runner's 1024 x 768 screen.
+    [W]::MoveWindow($script:main, 0, 0, 640, 440, $true) | Out-Null; Start-Sleep -Milliseconds 300
+    $r = Rect $script:main
+    $big = New-Object W+RECT
+    $big.Left = $r.Left; $big.Top = $r.Top
+    $big.Right = $r.Left + [int](($r.Right - $r.Left) * 1.5); $big.Bottom = $r.Top + [int](($r.Bottom - $r.Top) * 1.5)
+    $s1 = Sizes
+    [W]::DpiChanged($script:main, 144, $big); Start-Sleep -Milliseconds 500
+    $s2 = Sizes
+    Shot '13-scaled-150'
+    Check '150% scaling enlarges window, columns, rows and gap' (
+        [math]::Abs($s2.Window - 1.5 * $s1.Window) -le 2 -and [math]::Abs($s2.Column - 1.5 * $s1.Column) -le 2 -and
+        $s2.TreeRow -ge 1.25 * $s1.TreeRow -and $s2.RowsPerPixel -le 0.85 * $s1.RowsPerPixel -and $s2.Gap -eq 7) "$s1 -> $s2"
+    [W]::DpiChanged($script:main, 96, $r); Start-Sleep -Milliseconds 500
+    $s3 = Sizes
+    Check 'back to 100% restores every size' ("$s3" -eq "$s1") "$s1 -> $s3"
 }
 finally {
     Stop-Process -Id $p.Id -ErrorAction SilentlyContinue
