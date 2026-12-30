@@ -24,7 +24,7 @@ A native replacement for `eventvwr.msc`, written in Rust. The window never freez
   <img src="docs/images/speed-light.svg" width="800" alt="Launch to first events on a 300,000-event log: event-viewer-rs 0.06 s, built-in Event Viewer 5.4 s">
 </picture>
 
-<sub>[CI run of 24 December 2026](https://github.com/orbanbalage/event-viewer-rs/actions/runs/51669698343). event-viewer-rs times itself; the built-in viewer is polled from outside every 50 ms. Run it on your own PC with `scripts\compare-viewers.ps1`.</sub>
+[CI run of 24 December 2026](https://github.com/orbanbalage/event-viewer-rs/actions/runs/51669698343). event-viewer-rs times itself; the built-in viewer is polled from outside every 50 ms. Run it on your own PC with `scripts\compare-viewers.ps1`.
 
 ## Get it
 
