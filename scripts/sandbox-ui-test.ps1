@@ -21,6 +21,8 @@ param(
     [string]$OutDir = (Join-Path $PSScriptRoot '..\target\ui-walk'),
     # Extra arguments for ui-walk.ps1, e.g. '-Strict' or '-MaxTreeItems 50'.
     [string]$WalkArgs = '',
+    # The script in scripts\ to run in the sandbox. It gets -Exe and -OutDir, like ui-walk.ps1.
+    [string]$Script = 'ui-walk.ps1',
     [int]$TimeoutMinutes = 60,
     # Windows runs one sandbox at a time. If one is already in use (by another project, say), wait this long for it.
     [int]$WaitMinutes = 120,
@@ -82,7 +84,7 @@ $stage = Join-Path ([IO.Path]::GetTempPath()) "event-viewer-rs-sbx-$PID"
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'scripts\ui-walk') | Out-Null
 Copy-Item (Join-Path $root 'target\release\event-viewer-rs.exe') $stage
-Copy-Item (Join-Path $root 'scripts\ui-walk.ps1'), (Join-Path $root 'scripts\ui-test.ps1') (Join-Path $stage 'scripts')
+Copy-Item (Join-Path $root 'scripts\ui-walk.ps1'), (Join-Path $root 'scripts\ui-test.ps1'), (Join-Path $root "scripts\$Script") (Join-Path $stage 'scripts')
 Copy-Item (Join-Path $root 'scripts\ui-walk\Win32.cs') (Join-Path $stage 'scripts\ui-walk')
 
 $guest = 'C:\apps\event-viewer-rs'
@@ -117,8 +119,8 @@ try {
     Sbx push $stage $guest | Out-Null
     if ($LASTEXITCODE) { throw 'sbx push failed' }
 
-    Write-Host "Running the UI walk in the sandbox (up to $TimeoutMinutes min)..."
-    $run = "powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File $guest\scripts\ui-walk.ps1 -Exe $guest\event-viewer-rs.exe -OutDir $guestOut $WalkArgs"
+    Write-Host "Running $Script in the sandbox (up to $TimeoutMinutes min)..."
+    $run = "powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File $guest\scripts\$Script -Exe $guest\event-viewer-rs.exe -OutDir $guestOut $WalkArgs"
     & $Sbx exec --timeout ($TimeoutMinutes * 60) $run
     $code = $LASTEXITCODE
 
@@ -131,7 +133,7 @@ try {
         New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
         Copy-Item (Join-Path $results '*') $OutDir -Recurse -Force
         $OutDir = (Resolve-Path $OutDir).Path
-        Write-Host "Report: $(Join-Path $OutDir 'report.md')"
+        Write-Host "Results: $OutDir"
     } else {
         Write-Warning 'Could not find the results of the walk.'
     }

@@ -1,38 +1,105 @@
-<img src="crates/evapp/assets/icon-256.png" width="96" align="right" alt="event-viewer-rs icon">
+<div align="center">
 
-# event-viewer-rs
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/header-dark.svg">
+  <img src="docs/images/header-light.svg" width="560" alt="event-viewer-rs">
+</picture>
 
-A fast, non-blocking replacement for the Windows Event Viewer, written in Rust.
+**The Windows Event Viewer, without the wait.**<br>
+A native replacement for `eventvwr.msc`, written in Rust. The window never freezes while logs load.
 
-Goals:
+[![CI](https://github.com/orbanbalage/event-viewer-rs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/orbanbalage/event-viewer-rs/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/orbanbalage/event-viewer-rs)](https://github.com/orbanbalage/event-viewer-rs/releases/latest)
+![Windows 10 and later](https://img.shields.io/badge/Windows-10%2B-0078D4)
+![Built with Rust](https://img.shields.io/badge/built_with-Rust-D34516?logo=rust)
+[![License: MIT](https://img.shields.io/badge/license-MIT-3f8ae6)](LICENSE)
 
-- A drop-in for `eventvwr.msc` covering the same logs (Windows Logs plus Applications and Services Logs).
-- The UI never freezes while logs load: all querying and formatting happens off the UI thread.
-- Inspired by the architecture of the old, very fast NT/2000/XP `eventvwr.exe`.
+<a href="https://buymeacoffee.com/orbanbalage"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" height="44" alt="Buy me a coffee"></a>
 
-Status: MVP done; feature parity work (filter, find, sort, custom views, save) in review.
+[Get it](#get-it) · [What it does](#what-it-does) · [Shortcuts](#shortcuts) · [How it stays fast](#how-it-stays-fast) · [Code layout](#layout)
 
-Using it:
+</div>
 
-- Click a log in the tree. Rows appear as soon as the first page is read; scrolling reads more in the background.
-  An index of the whole log builds behind it (see the status bar), and sorting, filtering and finding use it.
-- Click any column header to sort by it; click again to reverse. View > Add/Remove Columns picks columns, and
-  headers can be dragged to reorder them.
-- Action > Filter Current Log filters by date, level, event IDs, source, task, keywords, user and computer, or by
-  XPath on the XML tab. Clear Filter undoes it.
-- Ctrl+F finds text in the visible columns and descriptions; F3 finds the next match; Esc stops a long search.
-- Enter or a double-click opens Event Properties (General / Friendly / XML, Copy, Previous/Next).
-  Ctrl+C copies the event as text in the built-in viewer's layout, Ctrl+Shift+C as XML.
-- File > Open Saved Log opens .evtx, .evt and .etl files; File > Save All/Filtered Events As writes .evtx, .xml,
-  .csv or .txt.
-- Custom Views: Administrative Events is built in; Action > Create Custom View saves views in the built-in viewer's
-  XML format, and File > Import Custom View reads ones saved by it.
-- Action > Clear Log and Log Properties (size, retention, enabled) need administrator rights for most logs.
-- View > Show Analytic and Debug Logs lists those logs too; they read oldest first, as in the built-in viewer.
-- When new events arrive, the status bar says so; press F5 to show them.
-- Drag the gaps between the panes to resize them. The detail pane can show General, Friendly or XML.
+<img src="docs/images/main-window.png" alt="The main window with the System log open: the tree of logs, the event list and the details of the selected warning">
 
-More: See [docs/plan.md](docs/plan.md) and [docs/architecture.md](docs/architecture.md).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-dark.svg">
+  <img src="docs/images/speed-light.svg" width="800" alt="Launch to first events on a 300,000-event log: event-viewer-rs 0.06 s, built-in Event Viewer 5.4 s">
+</picture>
+
+[CI run of 24 December 2026](https://github.com/orbanbalage/event-viewer-rs/actions/runs/51669698343). event-viewer-rs times itself; the built-in viewer is polled from outside every 50 ms. Run it on your own PC with `scripts\compare-viewers.ps1`.
+
+## Get it
+
+**[Download event-viewer-rs.exe](https://github.com/orbanbalage/event-viewer-rs/releases/latest/download/event-viewer-rs.exe)** for 64-bit Windows 10 or later. It's a single file with nothing to install. Older versions are on the [releases page](https://github.com/orbanbalage/event-viewer-rs/releases).
+
+The .exe isn't code-signed, so Windows may show "Windows protected your PC" the first time. Choose **More info**, then **Run anyway**.
+
+<details>
+<summary><b>Build it yourself</b></summary>
+<br>
+
+You need a stable Rust toolchain.
+
+```
+git clone https://github.com/orbanbalage/event-viewer-rs
+cd event-viewer-rs
+cargo build --release
+target\release\event-viewer-rs.exe
+```
+
+</details>
+
+The Security log needs administrator rights: use **File > Restart as administrator**.
+
+## What it does
+
+- **Every log you know.** Windows Logs plus Applications and Services Logs, in the same three-pane layout. Analytic and Debug logs are one menu item away.
+- **Sort by any column.** Click a header, click again to reverse. Add, remove and drag columns.
+- **Filter and find.** By date, level, event ID, source, task, keywords, user and computer, or with your own XPath.
+- **Your custom views.** Uses the built-in viewer's XML format, so existing views import. Administrative Events is built in.
+- **Open and save.** Opens `.evtx`, `.evt` and `.etl`; saves `.evtx`, `.xml`, `.csv` and `.txt`.
+- **Manage logs.** Clear a log, or change its size, retention and enabled state (most logs need administrator rights).
+
+<details>
+<summary><b>How does it compare with the built-in viewer?</b></summary>
+<br>
+
+| | event-viewer-rs | Built-in Event Viewer |
+|---|:---:|:---:|
+| First events, 300,000-event log | 0.06 s | 5.4 s |
+| Filter, find, sort, custom views | ✅ | ✅ |
+| Open and save `.evtx` | ✅ | ✅ |
+| Remote computers | ❌ | ✅ |
+| Subscriptions, tasks attached to events | ❌ | ✅ |
+
+</details>
+
+## Shortcuts
+
+| Key | Does |
+|---|---|
+| <kbd>Enter</kbd> or double-click | Open Event Properties (General, Friendly, XML) |
+| <kbd>Ctrl</kbd>+<kbd>F</kbd>, then <kbd>F3</kbd> | Find, then find the next match |
+| <kbd>Esc</kbd> | Stop a long search |
+| <kbd>Ctrl</kbd>+<kbd>C</kbd> | Copy the event as text |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> | Copy the event as XML |
+| <kbd>F5</kbd> | Show new events (the status bar says when there are some) |
+
+## How it stays fast
+
+The Event Viewer in Windows NT, 2000 and XP was quick because it was lazy: it read only the rows on screen. This one does the same with today's event log API, and moves the reading onto background threads.
+
+```mermaid
+flowchart LR
+    UI["Window<br>draws only visible rows"] -- "needs rows" --> R["Reader threads<br>one page at a time"]
+    R -- "page ready" --> UI
+    R --> L[("Windows<br>event log")]
+    I["Background index<br>sort, filter, find"] --> L
+    I -- "new view" --> UI
+```
+
+More in [docs/architecture.md](docs/architecture.md) and [docs/plan.md](docs/plan.md).
 
 ## Layout
 
@@ -44,17 +111,6 @@ More: See [docs/plan.md](docs/plan.md) and [docs/architecture.md](docs/architect
   scratch in the style of the built-in Event Viewer icon (a spiral-bound log book with warning and error badges), not
   copied from Windows. The "rs" tag is Rust orange (#D34516) with the letters in Alfa Slab One (SIL Open Font
   License), converted to outlines.
-
-## Building
-
-Requires Windows 10 or later and a stable Rust toolchain.
-
-```
-cargo build --release
-target\release\event-viewer-rs.exe
-```
-
-The Security log needs administrator rights: use **File > Restart as administrator**.
 
 ## Testing
 
